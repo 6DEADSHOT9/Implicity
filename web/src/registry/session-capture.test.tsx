@@ -4,7 +4,7 @@ import posthog from "posthog-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import actions from "../../../contracts/actions.json" with { type: "json" };
 import { BrowserCaptureProvider, useCapture, type CaptureRegistry } from "./capture";
-import { SESSIONS_KEY, TAB_SESSION_KEY } from "./capture-session";
+import { SESSION_ENDED_PREFIX, SESSION_RECORD_PREFIX, TAB_SESSION_KEY } from "./capture-session";
 
 vi.mock("posthog-js", () => ({ default: { init: vi.fn(), capture: vi.fn() } }));
 
@@ -169,7 +169,8 @@ describe("browser capture provider", () => {
     expect(events.map(({ name }) => name)).toEqual(["session_started", "search_used", "search_used"]);
     expect(new Set(events.map(({ session_id }) => session_id)).size).toBe(1);
     expect(JSON.parse(sessionStorage.getItem(TAB_SESSION_KEY) ?? "{}")).toMatchObject({ id: events[0].session_id });
-    expect(JSON.parse(localStorage.getItem(SESSIONS_KEY) ?? "{}")[events[0].session_id]).toMatchObject({ ended: false });
+    expect(JSON.parse(localStorage.getItem(SESSION_RECORD_PREFIX + events[0].session_id) ?? "{}")).toMatchObject({ id: events[0].session_id });
+    expect(localStorage.getItem(SESSION_ENDED_PREFIX + events[0].session_id)).toBeNull();
   });
 
   it("renders and still captures when session and local storage throw", async () => {
@@ -179,7 +180,7 @@ describe("browser capture provider", () => {
     for (const [target, name] of targets) Object.defineProperty(target, name, denied);
     try {
       expect(() => sessionStorage.getItem(TAB_SESSION_KEY)).toThrow("denied");
-      expect(() => localStorage.getItem(SESSIONS_KEY)).toThrow("denied");
+      expect(() => localStorage.getItem(TAB_SESSION_KEY)).toThrow("denied");
       mount();
       click();
       expect((await sent()).map(({ name }) => name)).toEqual(["session_started", "search_used"]);
@@ -193,8 +194,9 @@ describe("browser capture provider", () => {
     click();
     const before = await sent();
     // From here on the browser keeps returning these old values, and every write throws.
-    const snapshot = new Map([[TAB_SESSION_KEY, sessionStorage.getItem(TAB_SESSION_KEY)], [SESSIONS_KEY, localStorage.getItem(SESSIONS_KEY)]]);
-    const stale = { getItem: (key: string) => snapshot.get(key) ?? null, setItem: () => { throw new DOMException("full", "QuotaExceededError"); } } as unknown as Storage;
+    const snapshot = new Map([sessionStorage, localStorage].flatMap((storage) => Object.keys(storage).map((key) => [key, storage.getItem(key)!] as const)));
+    const full = () => { throw new DOMException("full", "QuotaExceededError"); };
+    const stale = { getItem: (key: string) => snapshot.get(key) ?? null, get length() { return snapshot.size; }, key: (index: number) => [...snapshot.keys()][index] ?? null, setItem: full, removeItem: full } as unknown as Storage;
     const targets = [window, globalThis].flatMap((target) => (["sessionStorage", "localStorage"] as const).map((name) => [target, name, Object.getOwnPropertyDescriptor(target, name)] as const));
     for (const [target, name] of targets) Object.defineProperty(target, name, { configurable: true, get: () => stale });
     try {
@@ -239,6 +241,83 @@ describe("browser capture provider", () => {
     expect(end?.sdkTimestamp?.toISOString()).toBe(lastActivity);
   });
 
+  it("leaves a pending end to a page with a project key when a page without one finds it idle", async () => {
+    const first = mount();
+    click();
+    const id = (await sent())[0].session_id;
+    first.unmount();
+    vi.stubEnv("VITE_POSTHOG_API_KEY", "");
+    vi.setSystemTime(Date.now() + idle);
+    const keyless = mount();
+    click();
+    keyless.unmount();
+    expect((await sent()).filter(({ name }) => name === "session_ended")).toEqual([]);
+    expect(localStorage.getItem(SESSION_ENDED_PREFIX + id)).toBeNull();
+    vi.stubEnv("VITE_POSTHOG_API_KEY", "test-project-token");
+    mount();
+    mount();
+    expect((await sent()).filter(({ name }) => name === "session_ended").map(({ session_id }) => session_id)).toEqual([id]);
+  });
+
+  it("marks nothing sent when capture is turned off while an end claim waits for its lock", async () => {
+    const queue: Array<() => void> = [];
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { locks: { request: (_name: string, critical: () => void) => new Promise<void>((settle) => { queue.push(() => { critical(); settle(); }); }) } }));
+    try {
+      const view = mount();
+      click();
+      const id = (await sent())[0].session_id;
+      act(() => { vi.advanceTimersByTime(idle); });
+      expect(queue).toHaveLength(1);
+      view.rerender(<BrowserCaptureProvider registry={registry} enabled={false}><Probe /></BrowserCaptureProvider>);
+      await act(async () => { queue.splice(0).forEach((run) => run()); await Promise.resolve(); });
+      expect((await sent()).filter(({ name }) => name === "session_ended")).toEqual([]);
+      view.rerender(<BrowserCaptureProvider registry={registry}><Probe /></BrowserCaptureProvider>);
+      await act(async () => { queue.splice(0).forEach((run) => run()); await Promise.resolve(); });
+      expect((await sent()).filter(({ name }) => name === "session_ended").map(({ session_id }) => session_id)).toEqual([id]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("marks nothing sent when the provider unmounts while an end claim waits for its lock", async () => {
+    const queue: Array<() => void> = [];
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { locks: { request: (_name: string, critical: () => void) => new Promise<void>((settle) => { queue.push(() => { critical(); settle(); }); }) } }));
+    try {
+      const view = mount();
+      click();
+      const id = (await sent())[0].session_id;
+      act(() => { vi.advanceTimersByTime(idle); });
+      expect(queue).toHaveLength(1);
+      view.unmount();
+      await act(async () => { queue.splice(0).forEach((run) => run()); await Promise.resolve(); });
+      expect((await sent()).filter(({ name }) => name === "session_ended")).toEqual([]);
+      mount();
+      await act(async () => { queue.splice(0).forEach((run) => run()); await Promise.resolve(); });
+      expect((await sent()).filter(({ name }) => name === "session_ended").map(({ session_id }) => session_id)).toEqual([id]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("stamps a late end with the last event's own timestamp even when every clock reading differs", async () => {
+    mount();
+    click();
+    const real = Date.now.bind(Date);
+    let tick = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + (tick += 1));
+    try {
+      act(() => { emitWithoutInput(); });
+      const last = (await sent()).at(-1)!;
+      vi.setSystemTime(real() + idle);
+      act(() => { emitWithoutInput(); });
+      const end = (await sent()).find(({ name }) => name === "session_ended")!;
+      expect(end.timestamp).toBe(last.timestamp);
+      expect(end.sdkTimestamp?.toISOString()).toBe(last.timestamp);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("renders a disabled provider and a temporary chat without storage records or the UUID API, and sends nothing", async () => {
     const randomUUID = crypto.randomUUID;
     Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefined });
@@ -249,7 +328,7 @@ describe("browser capture provider", () => {
       mount({ temporary: true });
       click();
       expect(sessionStorage.getItem(TAB_SESSION_KEY)).toBeNull();
-      expect(localStorage.getItem(SESSIONS_KEY)).toBeNull();
+      expect(localStorage.length).toBe(0);
     } finally {
       Object.defineProperty(crypto, "randomUUID", { configurable: true, value: randomUUID });
     }

@@ -6,9 +6,35 @@ import { createSessionHolder, watchSession, type SessionEvent, type SessionLock,
 const idle = actions.session_idle_milliseconds;
 type Sent = SessionEvent & SessionStamp;
 
-function memoryStore(from?: SessionStore & { dump(): Map<string, string> }): SessionStore & { dump(): Map<string, string> } {
+type MemoryStore = SessionStore & { dump(): Map<string, string> };
+function memoryStore(from?: MemoryStore): MemoryStore {
   const values = new Map(from?.dump());
-  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, dump: () => values };
+  return {
+    getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); },
+    removeItem: (key) => { values.delete(key); }, keys: () => [...values.keys()], dump: () => values,
+  };
+}
+
+/**
+ * Another tab's view of shared storage. While frozen, its reads return what it read earlier
+ * (the moment before another tab's write lands); its writes always reach shared storage.
+ */
+function tabView(store: MemoryStore) {
+  let frozen: Map<string, string> | undefined;
+  const view: SessionStore = {
+    getItem: (key) => frozen ? frozen.get(key) ?? null : store.getItem(key),
+    setItem: (key, value) => { frozen?.set(key, value); store.setItem(key, value); },
+    removeItem: (key) => { frozen?.delete(key); store.removeItem(key); },
+    keys: () => frozen ? [...frozen.keys()] : store.keys(),
+  };
+  return { view, freeze: () => { frozen = new Map(store.dump()); }, thaw: () => { frozen = undefined; } };
+}
+
+/** A Web Lock that the test grants later, one request per queued critical section. */
+function heldLock() {
+  const queue: Array<() => void> = [];
+  const lock: SessionLock = (_name, critical) => new Promise<void>((settle) => { queue.push(() => { critical(); settle(); }); });
+  return { lock, queue, grant: async () => { for (const run of queue.splice(0)) run(); await Promise.resolve(); await Promise.resolve(); } };
 }
 
 let sent: Sent[];
@@ -16,15 +42,19 @@ let shared: ReturnType<typeof memoryStore>;
 let ids: number;
 
 /** One page: its own tab store (sessionStorage) and claim, the origin's shared store (localStorage). */
-function page({ tab = memoryStore(), top = true, lock }: { tab?: ReturnType<typeof memoryStore>; top?: boolean; lock?: SessionLock } = {}) {
+function page({ tab = memoryStore(), top = true, lock = grantedLock, store = shared, accepts = () => true }: { tab?: MemoryStore; top?: boolean; lock?: SessionLock | null; store?: SessionStore; accepts?: () => boolean } = {}) {
   const holder = createSessionHolder({
-    tab, shared, top, page: {}, display: () => ({ mode: "dark", textScale: 4 }),
-    emit: (event, stamp) => { sent.push({ ...event, ...stamp }); },
+    tab, shared: store, top, page: {}, display: () => ({ mode: "dark", textScale: 4 }),
+    emit: (event, stamp) => { if (!accepts()) return false; sent.push({ ...event, ...stamp }); return true; },
     newId: () => `00000000-0000-4000-8000-${String((ids += 1)).padStart(12, "0")}`,
-    ...(lock ? { lock } : {}),
+    lock,
   });
   return { holder, tab };
 }
+
+/** Web Locks granted at once, as in an uncontended secure context. */
+const grantedLock: SessionLock = (_name, critical) => { critical(); };
+const ends = () => sent.filter(({ name }) => name === "session_ended").map(({ session_id }) => session_id.slice(-2));
 
 const names = () => sent.map(({ name, session_id }) => `${name} ${session_id.slice(-2)}`);
 
@@ -105,11 +135,97 @@ describe("session lifecycle across pages and tabs", () => {
     tab.holder.expireIdle();
     // An event with no input arrives before the browser runs the queued claim.
     tab.holder.ensureActive();
-    tab.holder.recordEvent();
+    tab.holder.recordEvent(Date.now());
     expect(tab.holder.id).not.toBe(first);
     queue.splice(0).forEach((critical) => critical());
     expect(names()).toEqual(["session_started 01", "session_started 02", "session_ended 01"]);
     expect(sent[2].timestamp).toBe(lastActivity);
+  });
+
+  it("keeps an end claim when another tab writes a stale view of shared storage afterwards", () => {
+    const stale = tabView(shared);
+    const owner = page({ store: stale.view });
+    owner.holder.ensureActive();
+    vi.advanceTimersByTime(idle);
+    stale.freeze();
+    const other = page();
+    other.holder.expireIdle();
+    owner.holder.recordEvent(Date.now() - idle);
+    stale.thaw();
+    other.holder.expireIdle();
+    page().holder.expireIdle();
+    expect(ends()).toEqual(["01"]);
+  });
+
+  it("keeps both sessions when two tabs start them from stale views", () => {
+    const stale = tabView(shared);
+    stale.freeze();
+    page().holder.ensureActive();
+    page({ store: stale.view }).holder.ensureActive();
+    stale.thaw();
+    vi.advanceTimersByTime(idle);
+    page().holder.expireIdle();
+    expect(ends().sort()).toEqual(["01", "02"]);
+  });
+
+  it("queues one claim while its lock is held, rotates meanwhile, and ends once when the lock settles", async () => {
+    const held = heldLock();
+    const tab = page({ lock: held.lock });
+    const stop = watchSession(tab.holder);
+    const first = tab.holder.id;
+    vi.advanceTimersByTime(idle);
+    for (let turn = 0; turn < 400; turn += 1) { vi.advanceTimersByTime(1); tab.holder.expireIdle(); }
+    expect(held.queue).toHaveLength(1);
+    // The pending record is not rescheduled, so no zero-delay timer spins while the lock is held.
+    expect(vi.getTimerCount()).toBe(0);
+    tab.holder.ensureActive();
+    expect(tab.holder.id).not.toBe(first);
+    await held.grant();
+    expect(ends()).toEqual(["01"]);
+    stop();
+  });
+
+  it("re-arms when a claim settles without sending, and retries the end", async () => {
+    const held = heldLock();
+    let capturing = true;
+    const tab = page({ lock: held.lock, accepts: () => capturing });
+    const stop = watchSession(tab.holder);
+    vi.advanceTimersByTime(idle);
+    capturing = false;
+    await held.grant();
+    expect(ends()).toEqual([]);
+    capturing = true;
+    vi.advanceTimersByTime(0);
+    await held.grant();
+    expect(ends()).toEqual(["01"]);
+    stop();
+  });
+
+  it("leaves an end for a page that can send it when the claiming page cannot", async () => {
+    const held = heldLock();
+    let capturing = true;
+    const closed = page({ lock: held.lock, accepts: () => capturing });
+    closed.holder.ensureActive();
+    vi.advanceTimersByTime(idle);
+    closed.holder.expireIdle();
+    capturing = false;
+    await held.grant();
+    expect(ends()).toEqual([]);
+    page().holder.expireIdle();
+    page().holder.expireIdle();
+    expect(ends()).toEqual(["01"]);
+  });
+
+  it("claims only this tab's own session when the browser has no cross-tab lock", () => {
+    const closed = page();
+    closed.holder.ensureActive();
+    vi.advanceTimersByTime(idle);
+    const withoutLocks = page({ lock: null });
+    withoutLocks.holder.ensureActive();
+    expect(ends()).toEqual([]);
+    vi.advanceTimersByTime(idle);
+    withoutLocks.holder.expireIdle();
+    expect(ends()).toEqual(["02"]);
   });
 
   it("gives a duplicated tab its own id, with one start per id", () => {

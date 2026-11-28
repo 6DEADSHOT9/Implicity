@@ -126,29 +126,42 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
   conversationId?: string;
   kind?: string;
 }) {
-  const active = enabled && !temporary;
+  // Capture is active only where it can send: enabled, not a temporary chat, and with a project key.
+  // Anywhere else the provider is a plain no-op with no capture state, so it never starts a session
+  // or marks another page's session ended without delivering anything.
+  const active = enabled && !temporary && Boolean(import.meta.env.VITE_POSTHOG_API_KEY);
+  /** What session events go through; a no-op whenever this provider is not mounted and active. */
   const captureRef = useRef<SessionCapture>(() => false);
-  // Capture state exists only for an active provider: a disabled one or a temporary chat is a plain no-op.
+  const liveRef = useRef<SessionCapture>(() => false);
   const holder = useMemo(() => active
-    ? createSessionHolder({ tab: safeStore(() => sessionStorage), shared: safeStore(() => localStorage), top: window.top === window, emit: (event, stamp) => { captureRef.current(event, undefined, stamp); } })
+    ? createSessionHolder({ tab: safeStore(() => sessionStorage), shared: safeStore(() => localStorage), top: window.top === window, emit: (event, stamp) => captureRef.current(event, undefined, stamp) })
     : undefined, [active]);
   const sink = useMemo<CaptureSink>(() => {
     if (!holder) {
-      captureRef.current = () => false;
+      captureRef.current = liveRef.current = () => false;
       return () => {};
     }
     const capture = createPostHogCapture(() => ({ session_id: holder.id, layout_version: layoutVersion, ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind ? { kind } : {}) }), registry, ids);
-    captureRef.current = capture;
+    // Installed during render, because children's mount effects run before this provider's.
+    captureRef.current = liveRef.current = capture;
     return (event, producer) => {
       if (event.name === "session_started" || event.name === "session_ended") return;
       holder.ensureActive();
-      if (capture(event, producer)) holder.recordEvent();
+      // One clock reading stamps the event and becomes the session's last event time.
+      const at = Date.now();
+      if (capture(event, producer, { session_id: holder.id, timestamp: at })) holder.recordEvent(at);
     };
   }, [holder, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
     if (!holder) return;
-    return watchSession(holder);
-  }, [holder]);
+    captureRef.current = liveRef.current;
+    const stop = watchSession(holder);
+    return () => {
+      stop();
+      // An end claim still waiting for its lock must not be marked sent by an unmounted provider.
+      captureRef.current = () => false;
+    };
+  }, [holder, sink]);
   return <CaptureProvider sink={sink}>{children}</CaptureProvider>;
 }
 
