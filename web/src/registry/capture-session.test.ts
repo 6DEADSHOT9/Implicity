@@ -275,6 +275,29 @@ describe("session lifecycle across pages and tabs", () => {
     stop();
   });
 
+  it("retries its previous session after rotating in a tab without Web Locks", () => {
+    const accepts = vi.fn(() => true);
+    const { holder } = page({ accepts, lock: null });
+    const stop = watchSession(holder);
+    const original = holder.id;
+    try {
+      accepts.mockReturnValue(false);
+      vi.advanceTimersByTime(idle);
+      accepts.mockReturnValue(true);
+      holder.activity();
+      expect(holder.id).not.toBe(original);
+      expect(ends()).toEqual([]);
+      vi.advanceTimersByTime(999);
+      expect(ends()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(ends()).toEqual(["01"]);
+      holder.expireIdle();
+      expect(ends()).toEqual(["01"]);
+    } finally {
+      stop();
+    }
+  });
+
   it("backs off refused ends and delivers one when the sink recovers", () => {
     const accepts = vi.fn(() => true);
     const tab = page({ accepts });

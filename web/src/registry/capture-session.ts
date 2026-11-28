@@ -171,7 +171,7 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   function update(id: string, change: (record: SessionRecord) => SessionRecord) { const record = read(id); if (record) write(change(record)); }
   function notify() { for (const listener of listeners) listener(); }
   function isIdle(record: SessionRecord, at = now()) { return at - record.lastActivity >= idleMilliseconds; }
-  function canClaim(id: string) { return !pending.has(id) && (lock !== null || id === current); }
+  function canClaim(id: string) { return !pending.has(id) && (lock !== null || id === current || retryAt.has(id)); }
 
   function claimTab(): string {
     const saved = readTab();
@@ -206,14 +206,17 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
       const claim = () => shared.setItem(SESSION_ENDED_PREFIX + id, JSON.stringify({ at: stamp.timestamp }), requirePersistence);
       retry = !emit({ name: "session_ended", mode: record.mode, text_scale: record.textScale, local_hour_bucket: record.localHourBucket }, stamp, claim);
     };
-    const backOff = () => { if (retry) retryAt.set(id, now() + END_RETRY_MILLISECONDS); };
+    const updateRetry = () => {
+      if (retry) retryAt.set(id, now() + END_RETRY_MILLISECONDS);
+      else retryAt.delete(id);
+    };
     if (!lock) {
       critical();
-      backOff();
+      updateRetry();
       return;
     }
     pending.add(id);
-    const settle = () => { backOff(); pending.delete(id); notify(); };
+    const settle = () => { updateRetry(); pending.delete(id); notify(); };
     const request = lock(END_LOCK_PREFIX + id, critical);
     if (request) void request.then(settle, settle);
     else settle();
@@ -235,13 +238,13 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
     expireIdle() {
       sync();
       const at = now();
-      for (const [id, deadline] of retryAt) if (deadline <= at) retryAt.delete(id);
+      for (const id of retryAt.keys()) if (!read(id) || isEnded(id)) retryAt.delete(id);
       for (const id of recordIds()) {
         const record = read(id);
         if (!record) continue;
         if (isEnded(id)) {
           if (at - record.lastActivity >= KEEP_ENDED_MILLISECONDS && shared.removeItem(SESSION_RECORD_PREFIX + id)) shared.removeItem(SESSION_ENDED_PREFIX + id);
-        } else if (canClaim(id) && !retryAt.has(id) && isIdle(record, at)) claimEnd(id);
+        } else if (canClaim(id) && (retryAt.get(id) ?? at) <= at && isIdle(record, at)) claimEnd(id);
       }
     },
     /** Before any event is stamped: ends idle sessions, rotates an idle or ended one, and starts the current one once. */
