@@ -1,10 +1,11 @@
 import actions from "../../../contracts/actions.json" with { type: "json" };
+import { emptySummary, endSummaries, recordInput, type Scope, type Summary, type SummaryEvent } from "./capture-signals";
 
 export type LocalHourBucket = "night" | "morning" | "afternoon" | "evening";
 export type SessionDisplay = { mode: "light" | "dark"; textScale: number };
 export type SessionEvent = { name: "session_started" | "session_ended"; mode: "light" | "dark"; text_scale: number; local_hour_bucket: LocalHourBucket };
 /** The session id and time a session event is stamped with, which can differ from the current session (a late end). */
-export type SessionStamp = { session_id: string; timestamp: number };
+export type SessionStamp = { session_id: string; timestamp: number; /** Conversation and kind the event belongs to, when not the page's current ones (a turn summary). */ scope?: Scope };
 export type SessionStore = {
   getItem(key: string): string | null;
   setItem(key: string, value: string, requirePersistence?: boolean): boolean;
@@ -19,7 +20,7 @@ export type SessionStore = {
 export type SessionLock = (name: string, critical: () => void) => Promise<void> | void;
 
 /** A session's start fields and activity. Written only by the tab or frames that own the session. */
-type SessionRecord = SessionDisplay & { id: string; localHourBucket: LocalHourBucket; lastActivity: number; lastEvent: number };
+type SessionRecord = SessionDisplay & { id: string; localHourBucket: LocalHourBucket; dayType?: "weekday" | "weekend"; lastActivity: number; lastEvent: number; /** The numbers behind this session's turn and session summaries. Absent on a record from before they existed. */ summary?: Summary };
 type TabRecord = { id: string; released: boolean; started: boolean };
 
 /** This tab's current session id, in sessionStorage: it survives a reload and goes away with the tab. */
@@ -111,6 +112,8 @@ export function localHourBucket(at: Date): LocalHourBucket {
   return hour < 6 ? "night" : hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening";
 }
 
+export const dayType = (at: Date) => at.getDay() === 0 || at.getDay() === 6 ? "weekend" : "weekday";
+
 export function readDisplay(): SessionDisplay {
   const root = document.querySelector<HTMLElement>("[data-gallery-root]") ?? document.documentElement;
   return { mode: root.dataset.mode === "dark" ? "dark" : "light", textScale: Math.min(5, Math.max(1, Number(root.dataset.textSize || 3))) };
@@ -143,7 +146,7 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   tab: SessionStore;
   shared: SessionStore;
   /** Dispatches a validated event only if its optional claim succeeds. */
-  emit: (event: SessionEvent, stamp: SessionStamp, claim?: () => boolean) => boolean;
+  emit: (event: SessionEvent | SummaryEvent, stamp: SessionStamp, claim?: () => boolean) => boolean;
   now?: () => number;
   display?: () => SessionDisplay;
   idleMilliseconds?: number;
@@ -205,6 +208,10 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
       const requirePersistence = !shared.isMemoryOnly?.(SESSION_RECORD_PREFIX + id);
       const claim = () => shared.setItem(SESSION_ENDED_PREFIX + id, JSON.stringify({ at: stamp.timestamp }), requirePersistence);
       retry = !emit({ name: "session_ended", mode: record.mode, text_scale: record.textScale, local_hour_bucket: record.localHourBucket }, stamp, claim);
+      // The end was claimed, so its summaries go out exactly once: the unfinished turn, then the session's own.
+      if (!retry && record.summary) {
+        for (const { event, scope } of endSummaries(record.summary, stamp.timestamp, { local_hour_bucket: record.localHourBucket, day_type: record.dayType ?? "weekday" })) emit(event, { ...stamp, scope: scope ?? {} });
+      }
     };
     const updateRetry = () => {
       if (retry) retryAt.set(id, now() + END_RETRY_MILLISECONDS);
@@ -256,7 +263,7 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
       // lock, and no event may be stamped with its id meanwhile. The claim sends that end later.
       if (record || readTab()?.started) current = newId();
       const at = now();
-      const started: SessionRecord = { id: current, localHourBucket: localHourBucket(new Date(at)), ...display(), lastActivity: at, lastEvent: at };
+      const started: SessionRecord = { id: current, localHourBucket: localHourBucket(new Date(at)), dayType: dayType(new Date(at)), ...display(), lastActivity: at, lastEvent: at, summary: emptySummary(at) };
       write(started);
       writeTab({ id: current, released: false, started: true });
       page.claimed = current;
@@ -267,9 +274,11 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
     activity() {
       holder.ensureActive();
       const at = now();
-      update(current, (record) => ({ ...record, lastActivity: at }));
+      update(current, (record) => { if (record.summary) recordInput(record.summary, at); return { ...record, lastActivity: at }; });
       notify();
     },
+    /** Changes the current session's summary numbers. Does nothing for a record from before they existed. */
+    edit(change: (summary: Summary) => void) { sync(); update(current, (record) => { if (record.summary) change(record.summary); return record; }); },
     /** An event was accepted on the current session, stamped at `at` (the same reading as its timestamp). */
     recordEvent(at: number) { update(current, (record) => ({ ...record, lastEvent: Math.max(record.lastEvent, at) })); },
     /** At `pagehide`: lets a reload of this tab keep its id. A storage write only; nothing is sent. */

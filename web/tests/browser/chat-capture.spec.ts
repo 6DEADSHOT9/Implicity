@@ -104,6 +104,51 @@ test("real chat navigation sends closed events and shares the message's session 
   }
 });
 
+test("real typing, reading and clicks become turn and session summaries without content", async ({ context, page }) => {
+  const prompt = "Zebra quartz private prompt";
+  const answer = "Zebra quartz private answer.";
+  const events = await watchEvents(context);
+  await page.clock.install();
+  await stubConversations(page);
+  await page.route("**/api/chat", (route) => route.fulfill({
+    status: 200, headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" },
+    body: [
+      { type: "start", messageId: "assistant" },
+      { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: answer },
+      { type: "text-end", id: "text" },
+      { type: "finish" },
+    ].map((part) => `data: ${JSON.stringify(part)}\n\n`).join("") + "data: [DONE]\n\n",
+  }));
+  await page.goto("/chat.html");
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await page.getByRole("textbox", { name: "Message" }).click();
+  await page.keyboard.type(prompt, { delay: 20 });
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(answer)).toBeVisible();
+  await expect.poll(() => events.filter(({ event }) => event === "answer_shown")).toHaveLength(1);
+  await page.mouse.move(40, 40);
+  await page.mouse.move(240, 340);
+  await page.getByRole("button", { name: /Second conversation/ }).click();
+  await expect.poll(() => events.filter(({ event }) => event === "turn_summary")).toHaveLength(1);
+  const [turn] = events.filter(({ event }) => event === "turn_summary");
+  expect(turn.properties).toMatchObject({
+    conversation_id: first,
+    typing: { backspace_rate: expect.closeTo(1 / (prompt.length + 1), 3), pause_count: 0 },
+    reading: { scroll_backs: 0 },
+  });
+  expect((turn.properties.typing as { burst_count: number }).burst_count).toBeGreaterThan(0);
+  expect((turn.properties.pointer as { distance_travelled: number }).distance_travelled).toBeGreaterThan(200);
+
+  await page.clock.fastForward("31:00");
+  await expect.poll(() => events.filter(({ event }) => event === "session_summary")).toHaveLength(1);
+  const [session] = events.filter(({ event }) => event === "session_summary");
+  expect(session.properties).toMatchObject({ turns: 1, kinds: [], typing: { burst_count: (turn.properties.typing as { burst_count: number }).burst_count } });
+  expect(session.properties).not.toHaveProperty("conversation_id");
+  for (const privateText of ["Zebra", "quartz", prompt, answer]) expect(JSON.stringify(events)).not.toContain(privateText);
+});
+
 test("native copy measures the rendered answer and code without presentation controls", async ({ context, page }) => {
   const small = "Private short copy sentinel.";
   const large = "Private long copy sentinel. ".repeat(120).trim();
