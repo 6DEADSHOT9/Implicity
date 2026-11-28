@@ -91,7 +91,7 @@ test("real chat navigation sends closed events and shares the message's session 
     own("draft_deleted", first, { length_bucket: "short" }),
     own("message_sent", first, { length_bucket: "short", attachment_count: 0 }),
     own("answer_shown", first, { length_bucket: "short", has_code: true, has_table: true, has_reasoning: false }),
-    own("answer_copied", first, { share_bucket: "some" }),
+    own("answer_copied", first, { share_bucket: "most" }),
     own("code_copied", first, { share_bucket: "all" }),
     own("conversation_ended", first),
     own("conversation_started", second),
