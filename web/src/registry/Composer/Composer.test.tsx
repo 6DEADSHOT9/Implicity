@@ -29,17 +29,23 @@ describe("Composer", () => {
     const onSubmit = vi.fn();
     const onAttachmentsChange = vi.fn();
     const onShortcut = vi.fn();
-    render(<CaptureProvider sink={recorder.sink}><Composer attachments={[]} shortcuts={[{ id: "cmd_550e8400-e29b-41d4-a716-446655440010", label: "Summarize" }]} onSubmit={onSubmit} onAttachmentsChange={onAttachmentsChange} onShortcut={onShortcut} /></CaptureProvider>);
+    const renderComposer = () => <CaptureProvider sink={recorder.sink}><Composer attachments={[]} shortcuts={[{ id: "cmd_550e8400-e29b-41d4-a716-446655440010", label: "Summarize" }]} onSubmit={onSubmit} onAttachmentsChange={(files) => onAttachmentsChange(files)} onShortcut={onShortcut} /></CaptureProvider>;
+    const view = render(renderComposer());
+    const attachmentEvents = () => recorder.events.filter(({ name }) => name === "attachment_added");
     await user.click(screen.getByRole("button", { name: "Add attachment" }));
     await user.click(screen.getByRole("menuitem", { name: "Add photos or files" }));
     const file = new File(["private"], "secret-plan.pdf", { type: "application/pdf" });
     fireEvent.change(screen.getByLabelText("Upload files"), { target: { files: [file] } });
     expect(await screen.findByText("secret-plan.pdf")).toBeTruthy();
+    expect(attachmentEvents()).toEqual([{ name: "attachment_added", type: "document" }]);
+    view.rerender(renderComposer());
+    expect(attachmentEvents()).toHaveLength(1);
     expect(onAttachmentsChange).toHaveBeenLastCalledWith([expect.objectContaining({ filename: "secret-plan.pdf" })]);
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Remove secret-plan.pdf" }));
     expect(screen.queryByText("secret-plan.pdf")).toBeNull();
     expect(onAttachmentsChange).toHaveBeenLastCalledWith([]);
+    expect(attachmentEvents()).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Add attachment" }));
     await user.click(screen.getByRole("menuitem", { name: "Add photos or files" }));
     fireEvent.change(screen.getByLabelText("Upload files"), { target: { files: [file] } });
@@ -47,6 +53,7 @@ describe("Composer", () => {
     await user.type(screen.getByRole("textbox", { name: "Message" }), "Draft");
     await user.click(screen.getByRole("button", { name: "Submit" }));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ text: "Draft", files: [expect.objectContaining({ filename: "secret-plan.pdf" })] }));
+    expect(attachmentEvents()).toEqual([{ name: "attachment_added", type: "document" }, { name: "attachment_added", type: "document" }]);
     await user.click(screen.getByRole("button", { name: "Summarize" }));
     expect(onShortcut).toHaveBeenCalledWith("cmd_550e8400-e29b-41d4-a716-446655440010");
     expect(recorder.events.filter(({ name }) => name === "shortcut_used")).toEqual([{ name: "shortcut_used", command: "cmd_550e8400-e29b-41d4-a716-446655440010" }]);
@@ -60,10 +67,17 @@ describe("Composer", () => {
     expect(entry.events).toContain("component_seen");
   });
   it("can keep drafts editable while preventing sends and hiding unsupported attachments", () => {
-    render(<Composer attachments={[]} shortcuts={[]} disabled attachmentsEnabled={false} />);
+    const recorder = recordingCapture();
+    const onAttachmentRejected = vi.fn();
+    render(<CaptureProvider sink={recorder.sink}><Composer attachments={[]} shortcuts={[]} disabled attachmentsEnabled={false} onAttachmentRejected={onAttachmentRejected} /></CaptureProvider>);
     expect(screen.getByRole("textbox", { name: "Message" }).hasAttribute("disabled")).toBe(false);
     expect(screen.getByRole("button", { name: "Submit" }).hasAttribute("disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
+    fireEvent.paste(screen.getByRole("textbox", { name: "Message" }), { clipboardData: {
+      items: [{ kind: "file", getAsFile: () => new File(["private"], "refused.pdf", { type: "application/pdf" }) }],
+    } });
+    expect(onAttachmentRejected).toHaveBeenCalledOnce();
+    expect(recorder.events.filter(({ name }) => name === "attachment_added")).toEqual([]);
   });
   it("accepts declared built-in and app-minted workflow Commands only, without duplicate ids", () => {
     const builtIn = "search";

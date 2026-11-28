@@ -3,6 +3,7 @@ import { Attachment, AttachmentInfo, AttachmentRemove, Attachments, type Attachm
 import { PromptInput, PromptInputActionAddAttachments, PromptInputActionMenu, PromptInputActionMenuContent, PromptInputActionMenuTrigger, PromptInputFooter, PromptInputSubmit, PromptInputTextarea, PromptInputTools, usePromptInputAttachments, type PromptInputMessage } from "../../components/ai-elements/prompt-input";
 import { Button } from "../../components/ui/button";
 import { Item } from "../../components/ui/item";
+import { attachmentType } from "../action-measurements";
 import { useCapture } from "../capture";
 import { useSeen } from "../use-seen";
 import { events } from "./events";
@@ -10,6 +11,15 @@ import { events } from "./events";
 type Props = { attachments: string[]; shortcuts: { id: string; label: string }[]; disabled?: boolean; attachmentsEnabled?: boolean; onAttachmentRejected?: () => void; onSubmit?: (message: PromptInputMessage) => void | Promise<void>; onShortcut?: (commandId: string) => void; onAttachmentsChange?: (files: AttachmentData[]) => void; onDraftChange?: (text: string) => void };
 function PendingAttachments({ onChange }: { onChange?: Props["onAttachmentsChange"] }) {
   const { files, remove } = usePromptInputAttachments();
+  const { emit } = useCapture<"attachment_added">("Composer");
+  const emitRef = useRef(emit);
+  emitRef.current = emit;
+  const previousIds = useRef(new Set(files.map(({ id }) => id)));
+  useEffect(() => {
+    const added = files.filter(({ id }) => !previousIds.current.has(id));
+    previousIds.current = new Set(files.map(({ id }) => id));
+    for (const { mediaType } of added) emitRef.current("attachment_added", { type: attachmentType(mediaType) });
+  }, [files]);
   useEffect(() => onChange?.(files), [files, onChange]);
   if (!files.length) return null;
   return <Attachments variant="list" aria-label="Selected files">{files.map((file) => <Attachment key={file.id} data={file} onRemove={() => remove(file.id)}><AttachmentInfo /><AttachmentRemove label={`Remove ${file.filename ?? "attachment"}`} /></Attachment>)}</Attachments>;

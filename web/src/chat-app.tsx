@@ -39,6 +39,21 @@ function messageText(message: UIMessage) {
   return message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n\n");
 }
 
+function copyLengths(source: Element, selection: Range) {
+  const walker = document.createTreeWalker(source, NodeFilter.SHOW_TEXT);
+  let copied = 0;
+  let total = 0;
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    if (node.parentElement?.closest('button, [data-slot="code-block-header"]')) continue;
+    total += node.length;
+    if (!selection.intersectsNode(node)) continue;
+    const from = selection.startContainer === node ? selection.startOffset : 0;
+    const to = selection.endContainer === node ? selection.endOffset : node.length;
+    copied += to - from;
+  }
+  return { copied, total };
+}
+
 function ConversationEvents({ id }: { id?: string }) {
   const { emit } = useCapture<"conversation_started" | "conversation_ended">();
   const emitRef = useRef(emit);
@@ -139,12 +154,12 @@ function ConversationChat({ conversation, onQuotaRefresh }: { conversation: Conv
     const range = selection.getRangeAt(0);
     const message = event.currentTarget;
     if (!message.contains(range.startContainer) || !message.contains(range.endContainer)) return;
-    const code = [...message.querySelectorAll('[data-slot="code-block-content"]')]
+    const answer = message.querySelector('[data-slot="answer-content"]');
+    if (!answer || !range.intersectsNode(answer)) return;
+    const code = [...answer.querySelectorAll('[data-slot="code-block-content"]')]
       .find((node) => node.contains(range.startContainer) && node.contains(range.endContainer));
-    const copyable = document.createRange();
-    copyable.selectNodeContents(code ?? message);
-    const copiedCharacters = range.toString().length;
-    if (copiedCharacters) emit(code ? "code_copied" : "answer_copied", { share_bucket: copyShare(copiedCharacters, copyable.toString().length) });
+    const { copied, total } = copyLengths(code ?? answer, range);
+    if (copied) emit(code ? "code_copied" : "answer_copied", { share_bucket: copyShare(copied, total) });
   }
 
   return <div data-chat-shell className="flex h-full min-h-0 min-w-0 flex-col">

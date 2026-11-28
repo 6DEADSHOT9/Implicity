@@ -103,6 +103,28 @@ test("an opted-in WidgetPicker preview sends setting_changed for the widget it n
   await captured(seen, "setting_changed", (entry) => entry.includes('"ResumeWidget"'));
 });
 
+test("an opted-in Composer preview captures the accepted PDF type once", async ({ page, context }) => {
+  const seen = await watchCapture(context);
+  await page.goto(`${optedIn}/tests/browser/focused-gallery.html?ids=Composer`);
+  const composer = page.frameLocator("iframe[title='Composer · empty']");
+  const filename = "private-attachment-sentinel.pdf";
+  const content = "private attachment contents";
+  await composer.getByLabel("Upload files").setInputFiles({
+    name: filename, mimeType: "application/pdf", buffer: Buffer.from(content),
+  });
+  const remove = composer.getByRole("button", { name: `Remove ${filename}` });
+  await expect(remove).toBeVisible();
+  const attachmentRequests = () => seen.filter((entry) => sent([entry], "attachment_added"));
+  await expect.poll(() => attachmentRequests().map((entry) => JSON.parse(entry.slice(entry.indexOf(" ") + 1)).batch
+    .filter(({ event }: { event: string }) => event === "attachment_added")
+    .map(({ properties }: { properties: { type: string } }) => properties.type)).flat()).toEqual(["document"]);
+  await remove.click();
+  await expect(remove).toHaveCount(0);
+  expect(attachmentRequests()).toHaveLength(1);
+  expect(seen.join("\n")).not.toContain(filename);
+  expect(seen.join("\n")).not.toContain(content);
+});
+
 test("an enabled MessageActions whose parent displays the new form sends representation_switched for answer_form", async ({ page, context }) => {
   const seen = await watchCapture(context);
   await page.goto("/tests/browser/capture-enabled.html");

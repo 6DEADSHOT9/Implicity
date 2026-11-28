@@ -28,13 +28,13 @@ async function watchEvents(context: BrowserContext) {
   return events;
 }
 
-async function stubConversations(page: Page) {
+async function stubConversations(page: Page, messages: { id: string; role: "assistant"; content: string }[] = []) {
   await page.route("**/api/conversations", (route) => route.fulfill({ json: [
     { id: first, title: "First conversation" }, { id: second, title: "Second conversation" },
   ] }));
   await page.route("**/api/conversations/*", (route) => {
     const id = new URL(route.request().url()).pathname.split("/").at(-1);
-    return route.fulfill({ json: { id, title: id === first ? "First conversation" : "Second conversation", messages: [] } });
+    return route.fulfill({ json: { id, title: id === first ? "First conversation" : "Second conversation", messages: id === first ? messages : [] } });
   });
   await page.route("**/api/quota", (route) => route.fulfill({ json: { state: "unknown", windows: [], resets_at: null } }));
 }
@@ -102,6 +102,53 @@ test("real chat navigation sends closed events and shares the message's session 
   for (const privateText of [draft, prompt, "A private answer.", "print(2)"]) {
     expect(JSON.stringify(events)).not.toContain(privateText);
   }
+});
+
+test("native copy measures the rendered answer and code without presentation controls", async ({ context, page }) => {
+  const small = "Private short copy sentinel.";
+  const large = "Private long copy sentinel. ".repeat(120).trim();
+  const code = "print('private code sentinel')";
+  const events = await watchEvents(context);
+  await stubConversations(page, [{ id: "assistant", role: "assistant", content: [
+    small, large, "```python\n" + code + "\n```", "| One | Two |\n| --- | --- |\n| 1 | 2 |",
+  ].join("\n\n") }]);
+  await page.goto("/chat.html");
+  await page.getByRole("button", { name: "Show more" }).click();
+  const answer = page.getByRole("article", { name: "Message" });
+  await expect(answer.getByRole("button", { name: "Show less" })).toBeVisible();
+  await expect(answer.getByRole("table")).toBeVisible();
+
+  const copied = () => events.filter(({ event }) => event === "answer_copied" || event === "code_copied")
+    .map(({ event, properties }) => [event, properties.share_bucket]);
+  async function copy(selection: "full" | "small" | "large" | "code") {
+    await answer.evaluate((node, selection) => {
+      const [short, long] = [...node.querySelectorAll("p")];
+      const range = document.createRange();
+      if (selection === "full") {
+        range.setStartBefore(short);
+        range.setEndAfter(node.querySelector("table")!);
+      } else {
+        range.selectNodeContents(selection === "small" ? short : selection === "large" ? long : node.querySelector("pre")!);
+      }
+      window.getSelection()?.removeAllRanges();
+      window.getSelection()?.addRange(range);
+    }, selection);
+    await page.keyboard.press("ControlOrMeta+c");
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  }
+  const expected: string[][] = [];
+  for (const [selection, event, bucket] of [
+    ["full", "answer_copied", "all"],
+    ["small", "answer_copied", "some"],
+    ["large", "answer_copied", "most"],
+    ["code", "code_copied", "all"],
+  ] as const) {
+    await copy(selection);
+    expected.push([event, bucket]);
+    await expect.poll(copied).toEqual(expected);
+  }
+  expect(JSON.stringify(events)).not.toContain("copy sentinel");
+  expect(JSON.stringify(events)).not.toContain(code);
 });
 
 test("stopping a displayed stream sends its elapsed seconds", async ({ context, page }) => {
