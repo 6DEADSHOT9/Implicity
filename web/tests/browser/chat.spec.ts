@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import defaultLook from "../../../contracts/looks/default.json" with { type: "json" };
 import focusedLook from "../../../contracts/looks/focused.json" with { type: "json" };
 import notebookLook from "../../../contracts/looks/notebook.json" with { type: "json" };
+import actions from "../../../contracts/actions.json" with { type: "json" };
 import { lookTokenValues } from "../../src/look-tokens";
 
 async function stubQuota(page: import("@playwright/test").Page) {
@@ -320,13 +321,14 @@ test("chat streams rendered content and reloads stored turns", async ({ page }) 
     const request = route.request().postDataJSON();
     sessionIds.push(request.session_id);
     const userText = request.messages.at(-1).parts[0].text as string;
+    const assistantId = `assistant-${messages.length}`;
     messages = [
       ...messages,
       { id: `user-${messages.length}`, role: "user", content: userText },
-      { id: "assistant-1", role: "assistant", content: '```python\nprint("hello")\n```\n\n| Item | State |\n| --- | --- |\n| Chat | Ready |' },
+      { id: assistantId, role: "assistant", content: '```python\nprint("hello")\n```\n\n| Item | State |\n| --- | --- |\n| Chat | Ready |' },
     ];
     const stream = [
-      { type: "start", messageId: "assistant-1" },
+      { type: "start", messageId: assistantId },
       { type: "text-start", id: "text-1" },
       { type: "text-delta", id: "text-1", delta: '```python\nprint("hello")\n```\n\n| Item | State |\n| --- | --- |\n| Chat | Ready |' },
       { type: "text-end", id: "text-1" },
@@ -349,13 +351,20 @@ test("chat streams rendered content and reloads stored turns", async ({ page }) 
   await page.reload();
   await expect(page.getByText("Show me a table", { exact: true })).toBeVisible();
   await expect(page.getByRole("table")).toBeVisible();
-  expect(await page.evaluate(() => sessionStorage.getItem("implicity.current_session_id"))).toBe(sessionId);
-  const rotatedSessionId = "550e8400-e29b-41d4-a716-446655440123";
-  await page.evaluate((id) => sessionStorage.setItem("implicity.current_session_id", id), rotatedSessionId);
   await page.getByRole("textbox", { name: "Message" }).fill("One more turn");
   await page.getByRole("button", { name: "Submit" }).click();
   await expect.poll(() => sessionIds.length).toBe(2);
-  expect(sessionIds[1]).toBe(rotatedSessionId);
+  expect(sessionIds[1]).toBe(sessionId);
+  await expect(page.getByRole("table")).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Submit" })).toBeEnabled();
+
+  const afterIdle = await page.evaluate((idle) => Date.now() + idle + 1, actions.session_idle_milliseconds);
+  await page.clock.setFixedTime(afterIdle);
+  await page.getByRole("textbox", { name: "Message" }).fill("A turn after idle");
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect.poll(() => sessionIds.length).toBe(3);
+  expect(sessionIds[2]).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(sessionIds[2]).not.toBe(sessionId);
 });
 
 test("long streamed answers stay open until reload, then fold by whole blocks", async ({ page }) => {
