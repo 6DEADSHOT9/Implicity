@@ -43,6 +43,7 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let visibleSince: number | undefined;
+    let localEligibleSince: number | undefined;
     let intersectionVisible = false;
     let needsFreshSample = false;
     let observer: IntersectionObserver;
@@ -108,6 +109,10 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
           if (needsFreshSample) viewportSamplePending = false;
         } else {
           localEntry = currentEntry;
+          if (scrollRoot) {
+            if (!currentEntry.isIntersecting) localEligibleSince = undefined;
+            else if (localEligibleSince === undefined) localEligibleSince = currentEntry.time;
+          }
           if (needsFreshSample) {
             if (scrollRoot) localSamplePending = false;
             else viewportSamplePending = false;
@@ -125,7 +130,10 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
         if (!intersectionVisible) {
           resetStretch();
         } else if (visibleSince === undefined) {
-          visibleSince = Math.max(entry.time, visibleEntry.time);
+          visibleSince = Math.max(
+            scrollRoot ? localEligibleSince ?? entry.time : entry.time,
+            visibleEntry.time,
+          );
         }
       }
       if (!intersectionVisible || visibleSince === undefined) return;
@@ -192,6 +200,7 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
         if (scrollRoot) rootVisible = false;
         localEntry = undefined;
         viewportEntry = undefined;
+        localEligibleSince = undefined;
         resetStretch();
         rootVisibleRef.current = rootVisible;
         if (scrollRoot) {

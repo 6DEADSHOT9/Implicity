@@ -134,6 +134,82 @@ test("a scroll exit before a blocked deadline cancels the occasion", async ({ pa
   expect(await page.evaluate(() => window.seenEvents)).toEqual([]);
 });
 
+test("a delayed window return starts the dwell at its recorded entry time", async ({ page }) => {
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(60_000);
+  await page.addInitScript(() => {
+    const NativeObserver = window.IntersectionObserver;
+    window.holdSeenWindowEntries = false;
+    window.pendingSeenWindowEntries = [];
+    window.seenLocalEntries = [];
+    window.seenWindowEntries = [];
+    window.flushSeenWindowEntries = () => {
+      const entries = window.pendingSeenWindowEntries.splice(0);
+      if (entries.length) window.seenWindowCallback?.(entries, window.seenWindowObserver!);
+    };
+    window.IntersectionObserver = class extends NativeObserver {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super((entries, observer) => {
+          const targetEntries = entries.filter((entry) => entry.target.id === "seen-target");
+          for (const entry of targetEntries) Object.defineProperty(entry, "time", { value: performance.now() });
+          if (options?.root instanceof Element && options.root.id === "scroll-root") window.seenLocalEntries.push(...targetEntries);
+          if (options?.root == null && targetEntries.length) {
+            window.seenWindowEntries.push(...targetEntries);
+            if (window.holdSeenWindowEntries) {
+              window.pendingSeenWindowEntries.push(...targetEntries);
+              window.seenWindowCallback = callback;
+              window.seenWindowObserver = observer;
+              return;
+            }
+          }
+          callback(entries, observer);
+        }, options);
+      }
+      takeRecords() { return []; }
+    };
+  });
+  await page.goto("/tests/browser/offscreen-scroll-seen.html?queued-return");
+  await page.locator("#seen-target").waitFor();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(100);
+  await expect.poll(() => page.evaluate(() => window.seenLocalEntries.length)).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => window.seenWindowEntries.some((entry) => entry.intersectionRatio >= 0.5))).toBe(true);
+  const startedAt = await page.evaluate(() => Math.max(
+    window.seenLocalEntries.filter((entry) => entry.intersectionRatio >= 0.5).at(-1)!.time,
+    window.seenWindowEntries.filter((entry) => entry.intersectionRatio >= 0.5).at(-1)!.time,
+  ));
+
+  await page.clock.runFor(1001);
+  await page.evaluate(() => {
+    window.holdSeenWindowEntries = true;
+    window.scrollTo(0, 0);
+  });
+  await expect.poll(() => page.evaluate(() => window.pendingSeenWindowEntries.some((entry) => entry.intersectionRatio < 0.5))).toBe(true);
+  const exitAt = await page.evaluate(() => window.pendingSeenWindowEntries.find((entry) => entry.intersectionRatio < 0.5)!.time);
+  await page.clock.runFor(500);
+  await page.evaluate(() => window.scrollTo(0, 100));
+  await expect.poll(() => page.evaluate(() => window.pendingSeenWindowEntries.some((entry) => entry.time > window.pendingSeenWindowEntries.find((sample) => sample.intersectionRatio < 0.5)!.time && entry.intersectionRatio >= 0.5))).toBe(true);
+  const returnAt = await page.evaluate(() => window.pendingSeenWindowEntries.find((entry) => entry.time > window.pendingSeenWindowEntries.find((sample) => sample.intersectionRatio < 0.5)!.time && entry.intersectionRatio >= 0.5)!.time);
+
+  await page.clock.runFor(startedAt + 3002 - await page.evaluate(() => performance.now()));
+  await expect.poll(() => page.evaluate(() => window.seenLocalEntries.length)).toBeGreaterThan(1);
+  expect(exitAt - startedAt).toBeGreaterThanOrEqual(1000);
+  expect(returnAt - exitAt).toBeGreaterThanOrEqual(499);
+  expect(await page.evaluate(() => window.seenEvents)).toEqual([]);
+  await page.evaluate(() => {
+    window.holdSeenWindowEntries = false;
+    window.flushSeenWindowEntries();
+  });
+  expect(await page.evaluate(() => window.seenEvents)).toEqual([]);
+
+  await page.clock.runFor(returnAt + 2999 - await page.evaluate(() => performance.now()));
+  expect(await page.evaluate(() => window.seenEvents)).toEqual([]);
+  await page.clock.runFor(1);
+  await expect.poll(() => page.evaluate(() => window.seenEvents.length)).toBe(1);
+  const [event] = await page.evaluate(() => window.seenEvents) as Extract<CapturedEvent, { name: "component_seen" }>[];
+  expect(event.seconds_visible).toBeGreaterThanOrEqual(3);
+  expect(event.seconds_visible).toBeLessThan(3.1);
+});
+
 test("a wall-clock adjustment does not change the reported visible duration", async ({ page }) => {
   await page.goto("/tests/browser/use-seen.html");
   await page.locator("#seen-target").waitFor();
