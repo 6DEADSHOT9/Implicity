@@ -3,7 +3,7 @@ import { act, render, screen } from "@testing-library/react";
 import posthog from "posthog-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import actions from "../../../contracts/actions.json" with { type: "json" };
-import { BrowserCaptureProvider, useCapture, type CaptureRegistry } from "./capture";
+import { BrowserCaptureProvider, useBrowserSessionId, useCapture, type CaptureRegistry } from "./capture";
 import { SESSION_ENDED_PREFIX, SESSION_RECORD_PREFIX, TAB_SESSION_KEY } from "./capture-session";
 
 vi.mock("posthog-js", () => ({ default: { init: vi.fn(), capture: vi.fn() } }));
@@ -271,6 +271,25 @@ describe("browser capture provider", () => {
     mount();
     mount();
     expect((await sent()).filter(({ name }) => name === "session_ended").map(({ session_id }) => session_id)).toEqual([id]);
+  });
+
+  it("keeps a keyless chat's message session across reloads without creating shared capture records", async () => {
+    vi.stubEnv("VITE_POSTHOG_API_KEY", "");
+    const messageSessions: string[] = [];
+    function SubmitProbe() {
+      const sessionId = useBrowserSessionId();
+      return <button onClick={() => messageSessions.push(sessionId())}>Send message</button>;
+    }
+    const mountChat = () => render(<BrowserCaptureProvider registry={registry} sessionRequired><SubmitProbe /></BrowserCaptureProvider>);
+    const initial = mountChat();
+    screen.getByRole("button", { name: "Send message" }).click();
+    window.dispatchEvent(new Event("pagehide"));
+    initial.unmount();
+    mountChat();
+    screen.getByRole("button", { name: "Send message" }).click();
+    expect(messageSessions).toEqual([expect.stringMatching(/^[0-9a-f-]{36}$/), messageSessions[0]]);
+    expect(localStorage.length).toBe(0);
+    expect(await sent()).toEqual([]);
   });
 
   it("marks nothing sent when capture is turned off while an end claim waits for its lock", async () => {

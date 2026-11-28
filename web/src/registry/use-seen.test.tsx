@@ -6,7 +6,7 @@ import { CaptureProvider, recordingCapture, SEEN_VISIBLE_RATIO, SEEN_VISIBLE_SEC
 type ObserverOptions = IntersectionObserverInit & { threshold: number[] };
 class TestIntersectionObserver {
   static instances: TestIntersectionObserver[] = [];
-  readonly root = null;
+  readonly root: Element | Document | null;
   readonly rootMargin = "0px";
   readonly thresholds: number[];
   target?: Element;
@@ -14,6 +14,7 @@ class TestIntersectionObserver {
   private nextObserveBatch?: number[];
 
   constructor(private callback: IntersectionObserverCallback, readonly options: ObserverOptions) {
+    this.root = options.root ?? null;
     this.thresholds = Array.isArray(options.threshold) ? options.threshold : [options.threshold];
     TestIntersectionObserver.instances.push(this);
   }
@@ -61,6 +62,10 @@ function ActionProbe({ captureRef, onVisible }: { captureRef: (ref: ReturnType<t
   return <section ref={ref}>action probe</section>;
 }
 
+function ScrollProbe() {
+  return <div ref={(node) => { if (node) Object.defineProperties(node, { scrollHeight: { value: 100 }, clientHeight: { value: 100 } }); }} data-scroll-root style={{ overflowY: "auto", height: 100 }}><div style={{ height: 500 }}><Probe /></div></div>;
+}
+
 function setup(slot?: string) {
   const capture = recordingCapture();
   const view = render(<CaptureProvider sink={capture.sink}><Probe slot={slot} /></CaptureProvider>);
@@ -99,6 +104,62 @@ describe("useSeen", () => {
     await passTime(3000);
     expect(capture.events).toEqual([{ ...seen, slot: "main" }]);
     expect(element.checkVisibility).toHaveBeenCalledWith({ opacityProperty: true, visibilityProperty: true });
+  });
+
+  it("uses the nearest scrollable ancestor as the observer root", () => {
+    const view = render(<CaptureProvider sink={() => undefined}><ScrollProbe /></CaptureProvider>);
+    const root = view.container.querySelector("[data-scroll-root]")!;
+    expect(TestIntersectionObserver.instances.some((observer) => observer.root === root)).toBe(true);
+  });
+
+  it("restarts the viewport dwell when one batch exits and re-enters", async () => {
+    const { capture, observer } = setup();
+    act(() => observer.setRatio(1));
+    await passTime(1000);
+    act(() => observer.deliver([0.4, 1]));
+    await passTime(2000);
+    expect(capture.events).toEqual([]);
+    await passTime(1000);
+    expect(capture.events).toEqual([seen]);
+  });
+
+  it("restarts the scroll-area dwell when one window batch exits and re-enters", async () => {
+    const capture = recordingCapture();
+    const view = render(<CaptureProvider sink={capture.sink}><ScrollProbe /></CaptureProvider>);
+    const root = view.container.querySelector("[data-scroll-root]")!;
+    const element = view.getByText("probe");
+    setVisible(element, true);
+    const rootObserver = TestIntersectionObserver.instances.find((observer) => observer.target === root)!;
+    const localObserver = TestIntersectionObserver.instances.find((observer) => observer.root === root)!;
+    const viewportObserver = TestIntersectionObserver.instances.filter((observer) => observer.root === null && observer.target === element).at(-1)!;
+    act(() => rootObserver.setRatio(1));
+    act(() => localObserver.setRatio(1));
+    act(() => viewportObserver.setRatio(1));
+    await passTime(1000);
+    act(() => viewportObserver.deliver([0.4, 1]));
+    await passTime(2000);
+    expect(capture.events).toEqual([]);
+    await passTime(1000);
+    expect(capture.events).toEqual([seen]);
+  });
+
+  it("does not use a stale window sample after the local deadline refresh", async () => {
+    const capture = recordingCapture();
+    const view = render(<CaptureProvider sink={capture.sink}><ScrollProbe /></CaptureProvider>);
+    const root = view.container.querySelector("[data-scroll-root]")!;
+    const element = view.getByText("probe");
+    setVisible(element, true);
+    const rootObserver = TestIntersectionObserver.instances.find((observer) => observer.target === root)!;
+    const localObserver = TestIntersectionObserver.instances.find((observer) => observer.root === root)!;
+    const viewportObserver = TestIntersectionObserver.instances.filter((observer) => observer.root === null && observer.target === element).at(-1)!;
+    act(() => rootObserver.setRatio(1));
+    act(() => localObserver.setRatio(1));
+    act(() => viewportObserver.setRatio(1));
+    await passTime(2999);
+    act(() => localObserver.deliver([1]));
+    viewportObserver.onNextObserve([0.14]);
+    await passTime(1);
+    expect(capture.events).toEqual([]);
   });
 
   it("signals first displayability through the same visibility observation", async () => {

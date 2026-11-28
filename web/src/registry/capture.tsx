@@ -17,6 +17,8 @@ export type CaptureRegistry = { version: number; entries: ReadonlyMap<string, { 
 export type CaptureContextValue = Pick<Event, "session_id" | "layout_version"> & Pick<Partial<Event>, "conversation_id" | "kind">;
 
 const CaptureContext = createContext<CaptureSink>(() => {});
+function requireBrowserSession(): string { throw new Error("Chat requires a browser session"); }
+const BrowserSessionContext = createContext(requireBrowserSession);
 const builtInValidator = validateEvent as (event: unknown) => boolean;
 const eventSchema = schema as unknown as { $defs: Record<string, { oneOf?: Array<{ $ref: string }>; properties?: Record<string, { const?: string }> }> };
 const eventProperties = new Map<string, Set<string>>();
@@ -57,14 +59,15 @@ export function createValidatedCapture({ context: contextSource, registry, send,
   return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
     if (isExcludedEvent(fields.name)) return false;
     const context = typeof contextSource === "function" ? contextSource() : contextSource;
+    const sessionEvent = fields.name === "session_started" || fields.name === "session_ended";
     const event = {
       ...roundSeconds(withoutSharedFields(fields)),
       event_id: crypto.randomUUID(),
       timestamp: new Date(stamp?.timestamp ?? Date.now()).toISOString(),
       contracts_version: 1,
       session_id: stamp?.session_id ?? context.session_id,
-      ...(context.conversation_id ? { conversation_id: context.conversation_id } : {}),
-      ...(context.kind ? { kind: context.kind } : {}),
+      ...(!sessionEvent && context.conversation_id ? { conversation_id: context.conversation_id } : {}),
+      ...(!sessionEvent && context.kind ? { kind: context.kind } : {}),
       layout_version: context.layout_version,
       registry_version: registry.version,
       device_class: typeof window !== "undefined" ? deviceClass(window.innerWidth) : "desktop",
@@ -117,28 +120,34 @@ export function CaptureProvider({ sink, children }: { sink: CaptureSink; childre
   return <CaptureContext.Provider value={sink}>{children}</CaptureContext.Provider>;
 }
 
-export function BrowserCaptureProvider({ children, registry, ids = emptyIds, temporary = false, enabled = true, layoutVersion = 1, conversationId, kind }: {
+export function BrowserCaptureProvider({ children, registry, ids = emptyIds, temporary = false, enabled = true, sessionRequired = false, layoutVersion = 1, conversationId, kind }: {
   children: ReactNode;
   registry: CaptureRegistry;
   ids?: { has: (type: AppIdType, id: string) => boolean };
   temporary?: boolean;
   enabled?: boolean;
+  sessionRequired?: boolean;
   layoutVersion?: number;
   conversationId?: string;
   kind?: string;
 }) {
-  // Capture is active only where it can send: enabled, not a temporary chat, and with a project key.
-  // Anywhere else the provider is a plain no-op with no capture state, so it never starts a session
-  // or marks another page's session ended without delivering anything.
+  // Chat needs a session id for message storage even when event capture is off.
+  // Use tab-only storage in that case so another page never finds an unsent session.
   const active = enabled && !temporary && Boolean(import.meta.env.VITE_POSTHOG_API_KEY);
   /** What session events go through; a no-op whenever this provider is not mounted and active. */
   const captureRef = useRef<SessionCapture>(() => false);
   const liveRef = useRef<SessionCapture>(() => false);
-  const holder = useMemo(() => active
-    ? createSessionHolder({ tab: safeStore(() => sessionStorage), shared: safeStore(() => localStorage), top: window.top === window, emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim) })
-    : undefined, [active]);
+  const holder = useMemo(() => {
+    if (!active && !sessionRequired) return;
+    const tab = safeStore(() => sessionStorage);
+    if (!active) return createSessionHolder({ tab, shared: tab, lock: null, emit: (_event, _stamp, claim) => claim?.() ?? true });
+    return createSessionHolder({
+      tab, shared: safeStore(() => localStorage), top: window.top === window,
+      emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim),
+    });
+  }, [active, sessionRequired]);
   const sink = useMemo<CaptureSink>(() => {
-    if (!holder) {
+    if (!holder || !active) {
       captureRef.current = liveRef.current = () => false;
       return () => {};
     }
@@ -152,7 +161,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       const at = Date.now();
       if (capture(event, producer, { session_id: holder.id, timestamp: at })) holder.recordEvent(at);
     };
-  }, [holder, layoutVersion, conversationId, kind, registry, ids]);
+  }, [holder, active, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
     if (!holder) return;
     captureRef.current = liveRef.current;
@@ -163,8 +172,17 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       captureRef.current = () => false;
     };
   }, [holder, sink]);
-  return <CaptureProvider sink={sink}>{children}</CaptureProvider>;
+  const sessionId = useMemo(() => {
+    if (!holder) return requireBrowserSession;
+    return () => {
+      holder.activity();
+      return holder.id;
+    };
+  }, [holder]);
+  return <BrowserSessionContext.Provider value={sessionId}><CaptureProvider sink={sink}>{children}</CaptureProvider></BrowserSessionContext.Provider>;
 }
+
+export function useBrowserSessionId() { return useContext(BrowserSessionContext); }
 
 export function useCaptureSink() { return useContext(CaptureContext); }
 

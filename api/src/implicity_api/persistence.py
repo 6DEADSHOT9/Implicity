@@ -1,11 +1,7 @@
 import json
 from typing import Any
 
-from implicity_contracts.codec import decode_contract, encode_contract
-from implicity_contracts.generated import Decision as ContractDecision
-from implicity_contracts.generated import Spec as ContractSpec
-from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
-from sqlalchemy import delete, event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.sql import visitors
@@ -14,10 +10,11 @@ from sqlalchemy.sql.schema import Table
 from sqlalchemy.sql.selectable import TableClause
 
 from implicity_api.db import engine as default_engine
-from implicity_api.models import METADATA
 from implicity_api.models.agent import AgentSession
 from implicity_api.models.app import Message, MessageSpec
 from implicity_api.models.engine import Decision
+from implicity_api.models.metadata import METADATA
+from implicity_api.stores.app import delete_unattached_message_specs_before
 
 TABLE_OWNERS = {
     table.name: owner
@@ -26,10 +23,6 @@ TABLE_OWNERS = {
 }
 OWNER_BY_METADATA = {metadata: owner for owner, metadata in METADATA.items()}
 SESSION_REQUIRED = (Message, AgentSession)
-CONTRACT_PAYLOADS = {
-    Decision: ContractDecision,
-    MessageSpec: ContractSpec,
-}
 
 
 class _OwnedSession(Session):
@@ -107,6 +100,11 @@ class ModuleStore:
         with self._session() as session:
             return session.scalars(select(model)).all()
 
+    def filter_by(self, model: type, **filters: Any) -> list[Any]:
+        _check_model(model, self.__owner)
+        with self._session() as session:
+            return session.scalars(select(model).filter_by(**filters)).all()
+
     def insert(self, row: Any):
         self._validate(row)
         with self._session() as session, session.begin():
@@ -130,23 +128,56 @@ class ModuleStore:
             session.flush()
         return rows
 
+    def attach_message_spec(self, message_id: str, spec_id: str) -> str | None:
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns message specs")
+        with self._session() as session, session.begin():
+            message = session.get(Message, message_id)
+            if message is None:
+                return "message_missing"
+            spec = session.get(MessageSpec, spec_id)
+            if spec is None:
+                return "spec_missing"
+            if message.data.get("role") != "assistant":
+                return "not_assistant"
+            existing = message.data.get("message_spec_id")
+            if spec.session_id is not None:
+                return (
+                    "already_attached"
+                    if existing != spec_id or spec.session_id != message.session_id
+                    else None
+                )
+            if existing is not None and existing != spec_id:
+                return "message_has_spec"
+            claimed = session.execute(
+                update(MessageSpec)
+                .where(MessageSpec.id == spec_id, MessageSpec.session_id.is_(None))
+                .values(session_id=message.session_id)
+            )
+            if claimed.rowcount != 1:
+                return "already_attached"
+            message.data = {**message.data, "message_spec_id": spec_id}
+        return None
+
     def delete_unattached_message_specs_before(self, cutoff) -> int:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns message specs")
-        statement = delete(MessageSpec).where(
-            MessageSpec.session_id.is_(None), MessageSpec.created_at < cutoff
-        )
-        _check_tables(statement, self.__owner)
-        with self._session() as session, session.begin():
-            return session.execute(statement).rowcount
+        return delete_unattached_message_specs_before(cutoff, self.__engine)
 
     def _validate(self, row: Any) -> None:
         model = type(row)
         _check_model(model, self.__owner)
         if isinstance(row, SESSION_REQUIRED) and not row.session_id:
             raise ValueError(f"{model.__tablename__} requires session_id")
-        contract = CONTRACT_PAYLOADS.get(model)
-        if contract:
+        if model in (Decision, MessageSpec):
+            from implicity_contracts.codec import decode_contract, encode_contract
+            from implicity_contracts.generated import Decision as ContractDecision
+            from implicity_contracts.generated import Spec as ContractSpec
+            from jsonschema.exceptions import (
+                ValidationError as JSONSchemaValidationError,
+            )
+
+            contract = ContractDecision if model is Decision else ContractSpec
             try:
                 value = decode_contract(json.dumps(row.data, allow_nan=False))
                 if not isinstance(value, contract):

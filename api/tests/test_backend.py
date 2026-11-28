@@ -17,10 +17,10 @@ from alembic.config import Config
 from implicity_api import backup
 from implicity_api.backup import backup_database, database_path
 from implicity_api.db import PROJECT_ROOT, database_url
-from implicity_api.models import METADATA
 from implicity_api.models.agent import AgentSession
 from implicity_api.models.app import Conversation, Message, MessageSpec
 from implicity_api.models.engine import Decision
+from implicity_api.models.metadata import METADATA
 from implicity_api.persistence import create_store
 from sqlalchemy import (
     column,
@@ -275,7 +275,12 @@ def test_session_derived_rows_require_session_id(tmp_path):
     app_store = create_store("app", bind)
     agent_store = create_store("agent", bind)
     for row, store in (
-        (Message(id="message", session_id=None, data={}), app_store),
+        (
+            Message(
+                id="message", session_id=None, conversation_id="conversation", data={}
+            ),
+            app_store,
+        ),
         (AgentSession(id="agent-session", session_id=None, data={}), agent_store),
     ):
         with pytest.raises(ValueError, match="requires session_id"):

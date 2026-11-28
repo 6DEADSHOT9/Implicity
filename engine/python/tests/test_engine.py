@@ -524,3 +524,9 @@ def test_engine_import_boundary_covers_nested_and_real_repository_packages(
         (nested / "guard.py").unlink()
     (nested / "guard.py").write_text("from . import memory\n")
     assert forbidden_imports(tmp_path / "implicity_engine", repository)
+
+
+def test_demo_python_host_keeps_the_engine_import_boundary() -> None:
+    repository = Path(__file__).parents[3]
+    package = repository / "engine/demo/src/implicity_engine_demo"
+    assert forbidden_imports(package, repository) == []
