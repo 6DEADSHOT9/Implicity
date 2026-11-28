@@ -143,6 +143,25 @@ describe("useSeen", () => {
     expect(capture.events).toEqual([seen]);
   });
 
+  it("does not use a stale window sample after the local deadline refresh", async () => {
+    const capture = recordingCapture();
+    const view = render(<CaptureProvider sink={capture.sink}><ScrollProbe /></CaptureProvider>);
+    const root = view.container.querySelector("[data-scroll-root]")!;
+    const element = view.getByText("probe");
+    setVisible(element, true);
+    const rootObserver = TestIntersectionObserver.instances.find((observer) => observer.target === root)!;
+    const localObserver = TestIntersectionObserver.instances.find((observer) => observer.root === root)!;
+    const viewportObserver = TestIntersectionObserver.instances.filter((observer) => observer.root === null && observer.target === element).at(-1)!;
+    act(() => rootObserver.setRatio(1));
+    act(() => localObserver.setRatio(1));
+    act(() => viewportObserver.setRatio(1));
+    await passTime(2999);
+    act(() => localObserver.deliver([1]));
+    viewportObserver.onNextObserve([0.14]);
+    await passTime(1);
+    expect(capture.events).toEqual([]);
+  });
+
   it("signals first displayability through the same visibility observation", async () => {
     const onVisible = vi.fn();
     const capture = recordingCapture();

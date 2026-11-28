@@ -52,6 +52,8 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
     let rootVisible = true;
     let localEntry: IntersectionObserverEntry | undefined;
     let viewportEntry: IntersectionObserverEntry | undefined;
+    let localSamplePending = false;
+    let viewportSamplePending = false;
     let resizeObserver: ResizeObserver;
     const clearTimer = () => {
       clearTimeout(timer);
@@ -61,6 +63,8 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
       clearTimer();
       visibleSince = undefined;
       needsFreshSample = false;
+      localSamplePending = false;
+      viewportSamplePending = false;
     };
     const schedule = (delay?: number) => {
       if (timer !== undefined || emittedRef.current) return;
@@ -72,8 +76,14 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
     const requestFreshSample = () => {
       clearTimer();
       needsFreshSample = true;
+      localSamplePending = !!scrollRoot;
+      viewportSamplePending = true;
       observer.unobserve(observedElement);
       observer.observe(observedElement);
+      if (scrollRoot) {
+        viewportObserver?.unobserve(observedElement);
+        viewportObserver?.observe(observedElement);
+      }
     };
     const emitSeen = (time: number) => {
       emittedRef.current = true;
@@ -93,8 +103,16 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
       const currentEntries = entries.filter(({ target }) => target === observedElement).sort((a, b) => a.time - b.time);
       if (!currentEntries.length) return;
       for (const currentEntry of currentEntries) {
-        if (fromViewport) viewportEntry = currentEntry;
-        else localEntry = currentEntry;
+        if (fromViewport) {
+          viewportEntry = currentEntry;
+          if (needsFreshSample) viewportSamplePending = false;
+        } else {
+          localEntry = currentEntry;
+          if (needsFreshSample) {
+            if (scrollRoot) localSamplePending = false;
+            else viewportSamplePending = false;
+          }
+        }
         const entry = localEntry;
         const visibleEntry = scrollRoot ? viewportEntry : localEntry;
         if (!entry || !visibleEntry) continue;
@@ -111,6 +129,7 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
         }
       }
       if (!intersectionVisible || visibleSince === undefined) return;
+      if (needsFreshSample && (localSamplePending || viewportSamplePending)) return;
 
       const latestVisible = observedElement.checkVisibility({ opacityProperty: true, visibilityProperty: true });
       if (!latestVisible) {

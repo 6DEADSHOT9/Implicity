@@ -14,7 +14,11 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.testclient import TestClient
+from implicity_api.app import create_app
 from implicity_api.models.agent import AgentSession, Base, QuotaLog
+from implicity_api.models.app import Message
+from implicity_api.models.metadata import METADATA
 from implicity_api.modules import agent as agent_module
 from implicity_api.modules.agent import (
     AI_SDK_STREAM_HEADERS,
@@ -26,6 +30,7 @@ from implicity_api.modules.agent import (
     UserMessage,
     stream_sse,
 )
+from implicity_api.modules.app.chat import create_conversation
 from implicity_api.persistence import create_store
 from sqlalchemy import create_engine
 
@@ -187,6 +192,27 @@ def fake_hermes():
         ]
 
         async def body():
+            if payload["input"] == "partial-held":
+                for event in [
+                    {"type": "response.created", "response": {"id": "partial"}},
+                    {
+                        "type": "response.output_item.added",
+                        "item": {"type": "message", "id": "partial-message"},
+                    },
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": "partial-message",
+                        "delta": "Partial",
+                    },
+                ]:
+                    yield f"data: {json.dumps(event)}\n\n"
+                stream_started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    stream_closed.set()
+                    raise
+                return
             if payload["input"] in {"slow", "held"}:
                 try:
                     if payload["input"] == "slow":
@@ -511,6 +537,109 @@ def test_disconnect_during_answer_allows_the_next_turn(fake_hermes, tmp_path):
 
     parts = anyio.run(check)
     assert any(part["type"] == "text-delta" for part in parts)
+
+
+def test_disconnect_cleanup_keeps_real_admission_until_cancel_finishes(
+    fake_hermes, tmp_path
+):
+    base_url, _, stream_started, stream_closed = fake_hermes
+    bind = create_engine(f"sqlite:///{tmp_path / 'disconnect-interleave.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    Base.metadata.create_all(bind)
+    app_store = create_store("app", bind)
+    conversation = create_conversation(app_store)
+    agent = HermesAgent(create_store("agent", bind), base_url, "test-key")
+    agent.start_conversation(conversation.id)
+    cancel = agent.cancel
+    overlapping_turn = []
+
+    def interleave_before_cancel(conversation_id):
+        try:
+            parts, release = agent.admit(
+                conversation_id, UserMessage("second during cleanup")
+            )
+        except RuntimeError as error:
+            assert str(error) == "Conversation is already streaming"
+        else:
+            overlapping_turn.append((parts, release))
+        cancel(conversation_id)
+
+    agent.cancel = interleave_before_cancel
+    app = create_app(chat_agent=agent, app_store_override=app_store)
+    body = json.dumps(
+        {
+            "id": conversation.id,
+            "session_id": "550e8400-e29b-41d4-a716-446655440099",
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "partial-held"}]}
+            ],
+        }
+    ).encode()
+
+    async def disconnect():
+        request_sent = False
+        partial_sent = asyncio.Event()
+
+        async def receive():
+            nonlocal request_sent
+            if not request_sent:
+                request_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await partial_sent.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message[
+                "type"
+            ] == "http.response.body" and b'"delta":"Partial"' in message.get(
+                "body", b""
+            ):
+                partial_sent.set()
+
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/chat",
+                "raw_path": b"/api/chat",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "server": ("test", 80),
+                "client": ("test", 1234),
+            },
+            receive,
+            send,
+        )
+
+    asyncio.run(disconnect())
+    assert stream_started.wait(timeout=3)
+    assert stream_closed.wait(timeout=3)
+    assert overlapping_turn == []
+    assistants = [
+        message
+        for message in app_store.list(Message)
+        if message.data["role"] == "assistant"
+    ]
+    assert [message.data["content"] for message in assistants] == ["Partial"]
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/chat",
+            json={
+                "id": conversation.id,
+                "session_id": "550e8400-e29b-41d4-a716-446655440099",
+                "messages": [
+                    {"role": "user", "parts": [{"type": "text", "text": "next turn"}]}
+                ],
+            },
+        )
+    assert response.status_code == 200
+    assert '"type":"text-delta"' in response.text
+    assert '"type":"abort"' not in response.text
 
 
 @pytest.fixture
