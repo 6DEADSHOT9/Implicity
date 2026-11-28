@@ -165,6 +165,17 @@ async function openAnswer(page: Page, content: string) {
   await page.goto("/chat.html");
   const answer = page.getByRole("article", { name: "Message" });
   await expect(answer).toBeVisible();
+  // A mouse drag uses measured coordinates, so wait until fonts are loaded and the answer has stopped moving.
+  await answer.evaluate(async (node) => {
+    await document.fonts.ready;
+    const left = () => Math.round(node.getBoundingClientRect().left * 10);
+    for (let stable = 0, last = left(); stable < 20;) {
+      await new Promise(requestAnimationFrame);
+      const now = left();
+      stable = now === last ? stable + 1 : 0;
+      last = now;
+    }
+  });
   return answer;
 }
 
