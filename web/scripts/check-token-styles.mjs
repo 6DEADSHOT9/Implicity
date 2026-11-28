@@ -16,6 +16,7 @@ const layoutKeywords = new Map([
   ["flex-wrap", new Set(["wrap"])],
   ["align-items", new Set(["center", "baseline"])],
   ["justify-content", new Set(["space-between"])],
+  ["border-style", new Set(["solid"])],
 ]);
 const tokenReference = /^var\(\s*(--[\w-]+)\s*\)$/i;
 const staticCandidates = new Set();
@@ -375,7 +376,7 @@ async function sourceFiles(path) {
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-export const paths = [...await sourceFiles(resolve(root, "web/src/registry")), ...await sourceFiles(resolve(root, "web/src/components/ui")), ...await sourceFiles(resolve(root, "web/src/components/ai-elements")), ...["renderer.tsx", "gallery.tsx", "gallery.css", "components/primitive-gallery.tsx", "preview-runtime.tsx", "preview-main.tsx"].map((file) => resolve(root, `web/src/${file}`))];
+export const paths = [...await sourceFiles(resolve(root, "web/src/registry")), ...await sourceFiles(resolve(root, "web/src/components/ui")), ...await sourceFiles(resolve(root, "web/src/components/ai-elements")), ...await sourceFiles(resolve(root, "engine/react/src")), ...await sourceFiles(resolve(root, "engine/demo/src")), ...["renderer.tsx", "gallery.tsx", "gallery.css", "components/primitive-gallery.tsx", "preview-runtime.tsx", "preview-main.tsx"].map((file) => resolve(root, `web/src/${file}`))];
 let failed = false;
 for (const path of paths) {
   const violations = tokenStyleViolations(await readFile(path, "utf8"), path);

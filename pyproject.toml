@@ -13,17 +13,24 @@ dev = [
 ]
 
 [tool.uv.workspace]
-members = ["api", "engine/python", "contracts/python"]
+members = ["api", "engine/python", "engine/demo", "contracts/python"]
 
 [tool.uv]
 package = false
 
 [tool.pytest.ini_options]
-testpaths = ["api/tests", "engine/python/tests"]
+testpaths = ["api/tests", "engine/python/tests", "engine/demo/tests"]
 
 [tool.ruff]
 line-length = 88
 target-version = "py314"
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
+select = ["E", "F", "I", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"implicity_api" = { msg = "engine packages must not import the app API" }
+
+[tool.ruff.lint.per-file-ignores]
+"api/**/*.py" = ["TID251"]
+"scripts/setup.py" = ["TID251"]
