@@ -5,6 +5,7 @@ import { resolveConfig } from "vite";
 const defaults = await resolveConfig({ configFile: false }, "serve");
 
 export default {
+  envDir: "..",
   plugins: [tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   server: {

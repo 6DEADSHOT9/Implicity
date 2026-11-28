@@ -152,7 +152,7 @@ export function MessageBody({ content, streaming = false, initiallyOpen = false,
   return <div ref={isLong ? longSeenRef : shortSeenRef} role={isLong ? "region" : undefined} aria-label={isLong ? "Long answer" : undefined} data-slot={isLong ? "long_answer" : undefined} data-state={isLong ? displayedState : undefined} className="w-full min-w-0 max-w-full">
     <Message role="article" from="assistant" aria-label="Message">
       <MessageContent className="w-full min-w-0 max-w-full break-words [&_a]:break-all [&_ol]:my-space-2 [&_ol]:list-decimal [&_ol]:ps-space-6 [&_ul]:my-space-2 [&_ul]:list-disc [&_ul]:ps-space-6 [&_li]:my-space-1 [&_h1]:text-heading-1 [&_h2]:text-heading-2 [&_h3]:text-heading-3 [&_h4]:text-heading-4 [&_h5]:text-heading-5 [&_h6]:text-heading-6">
-        <Markdown content={visibleContent} />
+        <div data-slot="answer-content"><Markdown content={visibleContent} /></div>
         {isLong && !streaming && displayedState === "folded"
           ? <Button variant="ghost" onClick={() => setState("open")}>Show more</Button>
           : null}

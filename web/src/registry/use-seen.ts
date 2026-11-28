@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCapture } from "./capture";
+import { SEEN_VISIBLE_RATIO, SEEN_VISIBLE_SECONDS } from "./capture-rules";
 
-export const SEEN_VISIBLE_RATIO = 0.5;
-export const SEEN_VISIBLE_SECONDS = 3;
+export { SEEN_VISIBLE_RATIO, SEEN_VISIBLE_SECONDS } from "./capture-rules";
 
 type SeenRef = ((node: Element | null) => void) & { reportVisible(): boolean };
 
@@ -124,8 +124,8 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
         const rootWidth = scrollRoot?.clientWidth ?? window.innerWidth;
         const rootHeight = scrollRoot?.clientHeight ?? window.innerHeight;
         const tall = (entry.boundingClientRect?.height ?? 0) > rootHeight;
-        const coversHalfRoot = tall && (visibleEntry.intersectionRect?.width ?? 0) * (visibleEntry.intersectionRect?.height ?? 0) >= rootWidth * rootHeight / 2;
-        intersectionVisible = entry.isIntersecting && visibleEntry.isIntersecting && rootVisible && (visibleEntry.intersectionRatio >= SEEN_VISIBLE_RATIO || !!(tall && coversHalfRoot));
+        const coversRootThreshold = tall && (visibleEntry.intersectionRect?.width ?? 0) * (visibleEntry.intersectionRect?.height ?? 0) >= rootWidth * rootHeight * SEEN_VISIBLE_RATIO;
+        intersectionVisible = entry.isIntersecting && visibleEntry.isIntersecting && rootVisible && (visibleEntry.intersectionRatio >= SEEN_VISIBLE_RATIO || !!(tall && coversRootThreshold));
         intersectionVisibleRef.current = intersectionVisible;
         if (!intersectionVisible) {
           resetStretch();
@@ -229,12 +229,12 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
       const rootWidth = scrollRoot ? scrollRoot.clientWidth : window.innerWidth;
       const rootHeight = scrollRoot ? scrollRoot.clientHeight : window.innerHeight;
       const threshold = rect.height > rootHeight
-        ? Math.min(1, rootWidth * rootHeight / (2 * rect.width * rect.height))
+        ? Math.min(1, rootWidth * rootHeight * SEEN_VISIBLE_RATIO / (rect.width * rect.height))
         : SEEN_VISIBLE_RATIO;
       observer = new IntersectionObserver((entries) => applyEntries(entries), { root: scrollRoot, threshold: [...new Set([0, threshold, SEEN_VISIBLE_RATIO])].sort((a, b) => a - b) });
       observer.observe(observedElement);
       if (scrollRoot) {
-        const coverageThreshold = Math.min(1, rootWidth * rootHeight / (2 * rect.width * rect.height));
+        const coverageThreshold = Math.min(1, rootWidth * rootHeight * SEEN_VISIBLE_RATIO / (rect.width * rect.height));
         viewportObserver = new IntersectionObserver((entries) => applyEntries(entries, true), { threshold: [...new Set([0, SEEN_VISIBLE_RATIO, coverageThreshold])].sort((a, b) => a - b) });
         viewportObserver.observe(observedElement);
       }
