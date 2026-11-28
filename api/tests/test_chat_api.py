@@ -786,7 +786,7 @@ def test_api_disconnect_saves_partial_answer_and_allows_another_turn(tmp_path):
                 "query_string": b"",
                 "headers": [(b"content-type", b"application/json")],
                 "server": ("test", 80),
-                "client": ("test", 1234),
+                "client": ("127.0.0.1", 1234),
             },
             receive,
             send,
@@ -875,7 +875,7 @@ def test_send_disconnect_persists_partial_answer_and_render_spec(tmp_path):
                     "http_version": "1.1", "method": "POST", "scheme": "http",
                     "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
                     "headers": [(b"content-type", b"application/json")],
-                    "server": ("test", 80), "client": ("test", 1234),
+                    "server": ("test", 80), "client": ("127.0.0.1", 1234),
                 }, receive, send
             )
         except ClientDisconnect:
@@ -971,7 +971,7 @@ def test_blocked_asgi_23_send_disconnect_closes_and_persists_before_next_turn(tm
                 "http_version": "1.1", "method": "POST", "scheme": "http",
                 "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
                 "headers": [(b"content-type", b"application/json")],
-                "server": ("test", 80), "client": ("test", 1234),
+                "server": ("test", 80), "client": ("127.0.0.1", 1234),
             }, receive, send
         )
 
@@ -1066,7 +1066,7 @@ def test_asgi_24_error_send_disconnect_does_not_duplicate_partial_reply(tmp_path
                     "http_version": "1.1", "method": "POST", "scheme": "http",
                     "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
                     "headers": [(b"content-type", b"application/json")],
-                    "server": ("test", 80), "client": ("test", 1234),
+                    "server": ("test", 80), "client": ("127.0.0.1", 1234),
                 }, receive, send
             )
         except ClientDisconnect:
@@ -1157,7 +1157,7 @@ def test_api_disconnect_before_first_event_keeps_the_admitted_prompt(tmp_path):
                 "query_string": b"",
                 "headers": [(b"content-type", b"application/json")],
                 "server": ("test", 80),
-                "client": ("test", 1234),
+                "client": ("127.0.0.1", 1234),
             },
             receive,
             send,
@@ -1233,7 +1233,7 @@ def test_response_start_failure_releases_the_turn_and_keeps_the_prompt(tmp_path)
                     "query_string": b"",
                     "headers": [(b"content-type", b"application/json")],
                     "server": ("test", 80),
-                    "client": ("test", 1234),
+                    "client": ("127.0.0.1", 1234),
                 },
                 receive,
                 fail_start,

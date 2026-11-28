@@ -735,3 +735,11 @@ def test_setup_rejects_timezone_abbreviation(tmp_path, monkeypatch):
 def test_provider_setup_lives_in_event_source():
     source = Path(setup.__file__).read_text().lower()
     assert "posthog" not in source
+
+
+def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path):
+    example = Path(__file__).parents[2] / ".env.example"
+    env = tmp_path / ".env"
+    first = setup.ensure_env(env, example)["IMPLICITY_PASSCODE"]
+    assert len(first) >= 32 and not first.startswith("replace-with-")
+    assert setup.ensure_env(env, example)["IMPLICITY_PASSCODE"] == first

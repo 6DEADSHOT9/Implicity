@@ -609,7 +609,7 @@ def test_disconnect_cleanup_keeps_real_admission_until_cancel_finishes(
                 "query_string": b"",
                 "headers": [(b"content-type", b"application/json")],
                 "server": ("test", 80),
-                "client": ("test", 1234),
+                "client": ("127.0.0.1", 1234),
             },
             receive,
             send,

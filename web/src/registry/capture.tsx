@@ -14,7 +14,8 @@ export type CaptureSink = (event: CapturedEvent, producer?: string) => void;
 type SessionCapture = (event: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => boolean;
 export type AppIdType = "command" | "kind" | "proposal" | "decision";
 export type CaptureRegistry = { version: number; entries: ReadonlyMap<string, { meta: Pick<SkeletonEntry["meta"], "slots" | "defaultStates" | "commands"> }> };
-export type CaptureContextValue = Pick<Event, "session_id" | "layout_version"> & Pick<Partial<Event>, "conversation_id" | "kind">;
+/** `temporary` marks a temporary chat: nothing leaves the page, whoever produced it. */
+export type CaptureContextValue = Pick<Event, "session_id" | "layout_version"> & Pick<Partial<Event>, "conversation_id" | "kind"> & { temporary?: boolean };
 
 const CaptureContext = createContext<CaptureSink>(() => {});
 function requireBrowserSession(): string { throw new Error("Chat requires a browser session"); }
@@ -57,8 +58,8 @@ export function createValidatedCapture({ context: contextSource, registry, send,
     }
   }
   return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
-    if (isExcludedEvent(fields.name)) return false;
     const context = typeof contextSource === "function" ? contextSource() : contextSource;
+    if (context.temporary || isExcludedEvent(fields.name)) return false;
     const sessionEvent = fields.name === "session_started" || fields.name === "session_ended";
     const event = {
       ...roundSeconds(withoutSharedFields(fields)),
@@ -151,7 +152,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       captureRef.current = liveRef.current = () => false;
       return () => {};
     }
-    const capture = createPostHogCapture(() => ({ session_id: holder.id, layout_version: layoutVersion, ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind ? { kind } : {}) }), registry, ids);
+    const capture = createPostHogCapture(() => ({ session_id: holder.id, layout_version: layoutVersion, temporary, ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind ? { kind } : {}) }), registry, ids);
     // Installed during render, because children's mount effects run before this provider's.
     captureRef.current = liveRef.current = capture;
     return (event, producer) => {
@@ -161,7 +162,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       const at = Date.now();
       if (capture(event, producer, { session_id: holder.id, timestamp: at })) holder.recordEvent(at);
     };
-  }, [holder, active, layoutVersion, conversationId, kind, registry, ids]);
+  }, [holder, active, temporary, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
     if (!holder) return;
     captureRef.current = liveRef.current;

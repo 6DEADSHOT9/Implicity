@@ -10,13 +10,13 @@ describe("Vite development proxy", () => {
       delete process.env.VITE_API_TARGET;
       vi.resetModules();
       const defaultConfig = (await import("../../vite.config")).default;
-      expect(defaultConfig.server.proxy["/api"]).toBe("http://127.0.0.1:8000");
+      expect(defaultConfig.server.proxy["/api"]).toEqual({ target: "http://127.0.0.1:8000", xfwd: true });
 
       process.env.VITE_API_TARGET = "http://api-development:8000";
       vi.resetModules();
       const config = (await import("../../vite.config")).default;
       const resolved = await resolveConfig(config, "serve");
-      expect(resolved.server.proxy?.["/api"]).toBe("http://api-development:8000");
+      expect(resolved.server.proxy?.["/api"]).toEqual({ target: "http://api-development:8000", xfwd: true });
 
       const webRoot = fileURLToPath(new URL("../../", import.meta.url));
       const workspaceRoot = resolve(webRoot, "..");

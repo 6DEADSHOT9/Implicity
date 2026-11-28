@@ -86,7 +86,7 @@ function ConversationEvents({ id }: { id?: string }) {
   return null;
 }
 
-function ConversationChat({ conversation, onQuotaRefresh }: { conversation: Conversation; onQuotaRefresh: () => Promise<Quota | undefined> }) {
+function ConversationChat({ conversation, temporary, onTemporaryChat, onQuotaRefresh }: { conversation: Conversation; temporary: boolean; onTemporaryChat: () => void; onQuotaRefresh: () => Promise<Quota | undefined> }) {
   const storedMessageCount = useRef(conversation.messages.length).current;
   const listRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
@@ -165,8 +165,11 @@ function ConversationChat({ conversation, onQuotaRefresh }: { conversation: Conv
   }
 
   return <div data-chat-shell className="flex h-full min-h-0 min-w-0 flex-col">
-    <ChatHeader title={conversation.title} onOpenSettings={() => {}} />
+    <ChatHeader title={temporary ? "Temporary chat" : conversation.title} onOpenSettings={() => {}} />
     <div ref={listRef} onScroll={(event) => { const target = event.currentTarget; followLatest.current = target.scrollHeight - target.scrollTop - target.clientHeight < 80; }} className="min-h-0 flex-1 overflow-y-auto p-space-4">
+      {temporary
+        ? <p role="note" className="mx-auto mb-space-3 w-full max-w-content text-sm">Nothing from it is recorded, remembered or used to adapt Implicity.</p>
+        : <div className="mx-auto mb-space-3 flex w-full max-w-content justify-end"><Button type="button" size="sm" variant="outline" onClick={onTemporaryChat}>Temporary chat</Button></div>}
       <ol aria-label="Conversation messages" className="mx-auto flex w-full max-w-content flex-col gap-space-4">
         {messages.map((message, index) => {
           const content = messageText(message);
@@ -210,6 +213,7 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversation, setConversation] = useState<Conversation>();
   const [conversationRevision, setConversationRevision] = useState(0);
+  const [temporary, setTemporary] = useState(false);
   const [quota, setQuota] = useState("Unknown");
   const [error, setError] = useState(false);
   const refreshQuota = useCallback(async () => {
@@ -226,6 +230,7 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
   const openConversation = useCallback(async (id: string) => {
     try {
       setConversation(await request<Conversation>(`/api/conversations/${id}`));
+      setTemporary(false);
       setConversationRevision((revision) => revision + 1);
       setError(false);
     } catch {
@@ -233,10 +238,12 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
     }
   }, []);
 
-  const newChat = useCallback(async () => {
+  const newChat = useCallback(async (isTemporary = false) => {
     try {
       const created = await request<ConversationSummary>("/api/conversations", { method: "POST" });
-      setConversations((current) => [created, ...current.filter(({ id }) => id !== created.id)]);
+      // A temporary chat stays out of the list of chats.
+      if (!isTemporary) setConversations((current) => [created, ...current.filter(({ id }) => id !== created.id)]);
+      setTemporary(isTemporary);
       setConversation({ ...created, messages: [] });
       setConversationRevision((revision) => revision + 1);
       setError(false);
@@ -261,10 +268,10 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
   const content = <AppShell panelOpen={false} slots={{
     navigation: [<ConversationNavigation key="navigation" items={conversations.map(({ id, title }) => ({ id, label: title }))} recent={[]} projects={[]} quota={quota} onNewChat={() => void newChat()} onSelect={(id) => void openConversation(id)} />],
     main: [conversation
-      ? <ConversationChat key={`${conversation.id}-${conversationRevision}`} conversation={conversation} onQuotaRefresh={refreshQuota} />
-      : <main key="empty" className="flex h-full min-h-0 flex-col items-center justify-center gap-space-3 overflow-y-auto p-space-4"><h1 className="text-heading-2 font-semibold">Implicity</h1><p>Start a conversation.</p><Button onClick={() => void newChat()}>New chat</Button>{error && <p role="alert">The chat service could not be reached.</p>}</main>],
+      ? <ConversationChat key={`${conversation.id}-${conversationRevision}`} conversation={conversation} temporary={temporary} onTemporaryChat={() => void newChat(true)} onQuotaRefresh={refreshQuota} />
+      : <main key="empty" className="flex h-full min-h-0 flex-col items-center justify-center gap-space-3 overflow-y-auto p-space-4"><h1 className="text-heading-2 font-semibold">Implicity</h1><p>Start a conversation.</p><Button onClick={() => void newChat()}>New chat</Button><Button variant="outline" onClick={() => void newChat(true)}>Temporary chat</Button>{error && <p role="alert">The chat service could not be reached.</p>}</main>],
   }} />;
-  return captureRegistry ? <BrowserCaptureProvider registry={captureRegistry} conversationId={conversation?.id} sessionRequired>
+  return captureRegistry ? <BrowserCaptureProvider registry={captureRegistry} conversationId={conversation?.id} temporary={temporary} sessionRequired>
     <ConversationEvents id={conversation?.id} />
     {content}
   </BrowserCaptureProvider> : content;

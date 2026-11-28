@@ -10,7 +10,8 @@ export default {
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   server: {
     fs: { deny: [...defaults.server.fs.deny, "**/data/**"] },
-    proxy: { "/api": process.env.VITE_API_TARGET ?? "http://127.0.0.1:8000" },
+    // xfwd names the real caller, so the API can tell this machine from another device behind the proxy.
+    proxy: { "/api": { target: process.env.VITE_API_TARGET ?? "http://127.0.0.1:8000", xfwd: true } },
   },
   build: { rollupOptions: { input: { gallery: "index.html", preview: "preview.html", chat: "chat.html" } } },
 };

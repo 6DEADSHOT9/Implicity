@@ -15,6 +15,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from implicity_api.access import RequireDevicePasscode
 from implicity_api.backup import daily_backups
 from implicity_api.stores.app import discard_unattached_message_specs
 
@@ -132,7 +133,9 @@ def create_app(
     *,
     chat_agent=None,
     app_store_override=None,
+    passcode: str | None = None,
 ) -> FastAPI:
+    passcode = passcode or os.getenv("IMPLICITY_PASSCODE")
     if allowed_hosts is None:
         allowed_hosts = os.getenv(
             "MCP_ALLOWED_HOSTS", "localhost:*,127.0.0.1:*,[::1]:*"
@@ -190,6 +193,7 @@ def create_app(
                 mcp_start = None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(RequireDevicePasscode, passcode=passcode)
     agent = chat_agent
     conversation_store = app_store_override
 

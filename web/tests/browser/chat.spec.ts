@@ -6,6 +6,9 @@ import notebookLook from "../../../contracts/looks/notebook.json" with { type: "
 import actions from "../../../contracts/actions.json" with { type: "json" };
 import { lookTokenValues } from "../../src/look-tokens";
 
+// The first-run screen is covered in onboarding.spec.ts; these specs start from a person who has agreed.
+test.beforeEach(({ context }) => context.addInitScript(() => localStorage.setItem("implicity.consent", JSON.stringify({ memory: true, deleted_drafts: true, state_inference: true }))));
+
 async function stubQuota(page: import("@playwright/test").Page) {
   await page.route("**/api/quota", (route) => route.fulfill({ json: {
     state: "ok",
