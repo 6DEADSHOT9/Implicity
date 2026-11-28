@@ -38,16 +38,16 @@ class DemoIds:
         return DecisionId(root=f"dec_{uuid5(NAMESPACE, f'd{self.decisions}')}")
 
 
-def create_app() -> FastAPI:
+def create_app(*, canned_days: int = 5) -> FastAPI:
     dimensions = [
         load_dimension(Path(__file__).parents[2] / "long_answers.yaml")
     ]
     counts: dict[str, list[tuple[DailyCount, str]]] = {
         feature: [] for feature in ("long_answer_seen", "expanded", "collapsed")
     }
-    for day_offset in range(4, -1, -1):
+    for day_offset in range(canned_days - 1, -1, -1):
         day = TODAY - timedelta(days=day_offset)
-        day_index = 4 - day_offset
+        day_index = canned_days - 1 - day_offset
         conversations = frozenset(
             {f"conversation-{day_index}", f"conversation-{day_index + 1}"}
         )
@@ -73,7 +73,10 @@ def create_app() -> FastAPI:
 
     @app.get("/state")
     def state(kind: str = "coding") -> dict:
-        return {"kind": kind, "values": engine.state(kind).values}
+        try:
+            return {"kind": kind, "values": engine.state(kind).values}
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     @app.get("/notices")
     def notices() -> list[dict]:
@@ -92,7 +95,10 @@ def create_app() -> FastAPI:
 
     @app.post("/decisions/{decision_id}/keep")
     def keep(decision_id: str) -> dict:
-        return verdict(engine.keep(decision_id))
+        result = engine.keep(decision_id)
+        if result.status == "rejected":
+            raise HTTPException(status_code=409, detail=result.reason)
+        return verdict(result)
 
     @app.post("/decisions/{decision_id}/undo")
     def undo(decision_id: str) -> dict:
@@ -112,6 +118,10 @@ def create_app() -> FastAPI:
             (result for result in results if result.status == "admitted"), None
         )
         return verdict(admitted) if admitted else {"status": "no_change"}
+
+    @app.post("/demo/automatic")
+    def return_to_automatic() -> dict:
+        return verdict(engine.return_to_automatic("long_answers", "coding"))
 
     return app
 

@@ -119,6 +119,14 @@ describe("token-only style guard", () => {
     expect(tokenStyleViolations(source.replace(', bad: "bg-red-500"', ""), componentFile)).toEqual([]);
   });
 
+  it("includes the engine React package and demo sources", () => {
+    const engineRoot = fileURLToPath(new URL("../../engine/react/src/ChangeNotice.tsx", import.meta.url));
+    const demoStyle = fileURLToPath(new URL("../../engine/demo/src/demo.css", import.meta.url));
+    expect(paths).toContain(engineRoot);
+    expect(paths).toContain(demoStyle);
+    expect(tokenStyleViolations('const View = () => <div style={{ color: "#f00" }} />;', engineRoot)).toContain("color: #f00");
+  });
+
   it("allows gallery classes only in the gallery and layout keywords only in layout properties", () => {
     expect(tokenStyleViolations('const View = () => <div className="gallery-control" />;', componentFile).some((message) => message.includes("gallery-control"))).toBe(true);
     expect(tokenStyleViolations('const View = () => <div className="gallery-control" />;', rendererFile).some((message) => message.includes("gallery-control"))).toBe(true);

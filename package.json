@@ -6,8 +6,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "lint": "pnpm --filter @implicity/web lint",
-    "test": "pnpm --filter @implicity/web test"
+    "lint": "pnpm --filter @implicity/web lint && pnpm --filter @implicity/engine-react lint && pnpm --filter @implicity/engine-demo lint",
+    "test": "pnpm --filter @implicity/web test && pnpm --filter @implicity/engine-react test && pnpm --filter @implicity/engine-demo test"
   },
   "devDependencies": {
     "json-schema-to-typescript": "15.0.4"

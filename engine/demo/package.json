@@ -2,7 +2,7 @@
   "name": "@implicity/engine-demo",
   "private": true,
   "type": "module",
-  "scripts": { "dev": "node start.mjs", "test": "vitest run" },
+  "scripts": { "dev": "node start.mjs", "lint": "eslint src tests && tsc --noEmit -p tsconfig.json", "test": "vitest run" },
   "dependencies": {
     "@implicity/engine-react": "workspace:*",
     "react": "19.3.1",
@@ -13,6 +13,8 @@
     "@testing-library/react": "16.3.3",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "@typescript-eslint/parser": "8.73.0",
+    "eslint": "10.15.0",
     "jsdom": "26.1.0",
     "typescript": "6.0.3",
     "vite": "8.3.8",

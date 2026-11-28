@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ChangeNotice } from "@implicity/engine-react";
 
-type Decision = { id: string; dimension: string; from_: string; to: string; reason: string };
+type Decision = { id: string; dimension: string; from: string; to: string; reason: string };
 type State = { kind: string; values: Record<string, string | null> };
 
 export function App() {
@@ -45,7 +45,7 @@ export function App() {
   }
 
   return (
-    <main style={{ color: "var(--foreground)", fontFamily: "var(--font-body)", margin: "var(--space-6) auto", maxWidth: "var(--content-max-width)", padding: "var(--space-4)" }}>
+    <main style={{ color: "var(--foreground)", fontFamily: "var(--font-body)", marginBlock: "var(--space-6)", marginInline: "auto", maxWidth: "var(--content-max-width)", padding: "var(--space-4)" }}>
       <h1>Adaptive engine</h1>
       <p>One dimension, canned counts, and the real Python engine.</p>
       <p>Long answers: <strong>{state?.values.long_answers ?? "Loading…"}</strong> for coding chats</p>
@@ -54,7 +54,7 @@ export function App() {
       {notice && <ChangeNotice
         decision_id={notice.id}
         title={`Long answers changed to ${notice.to}`}
-        reason={notice.reason}
+        reason="The canned counts show frequent expansions in coding chats."
         onShown={() => request(`/notices/${notice.id}/shown`, { method: "POST" }).then(() => undefined)}
         onKeep={() => { void answer("keep"); }}
         onUndo={() => { void answer("undo"); }}
@@ -65,6 +65,9 @@ export function App() {
 
 async function request<T = void>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
-  if (!response.ok) throw new Error(`Demo host returned ${response.status}.`);
+  if (!response.ok) {
+    const error = await response.json() as { detail?: unknown };
+    throw new Error(typeof error.detail === "string" ? error.detail : `Demo host returned ${response.status}.`);
+  }
   return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }

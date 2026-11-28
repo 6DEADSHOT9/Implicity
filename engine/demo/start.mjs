@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import ports from "./ports.json" with { type: "json" };
 import { fileURLToPath } from "node:url";
 
 const cwd = fileURLToPath(new URL("./", import.meta.url));
@@ -7,7 +8,7 @@ const vite = fileURLToPath(new URL("./node_modules/vite/bin/vite.js", import.met
 const processes = [
   spawn("uv", [
     "run", "--package", "implicity-engine-demo", "uvicorn",
-    "implicity_engine_demo.host:app", "--host", "127.0.0.1", "--port", "5322",
+    "implicity_engine_demo.host:app", "--host", "127.0.0.1", "--port", String(ports.host),
   ], { cwd: root, stdio: "inherit" }),
   spawn(process.execPath, [vite, "--config", "vite.config.ts"], { cwd, stdio: "inherit" }),
 ];
