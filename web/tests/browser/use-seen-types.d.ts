@@ -8,6 +8,15 @@ declare global {
     seenObserverReady: boolean;
     delaySeenObserver: boolean;
     pendingSeenObserverCallbacks: Array<() => void>;
+    holdSeenWindowEntries: boolean;
+    pendingSeenWindowEntries: IntersectionObserverEntry[];
+    seenLocalEntries: IntersectionObserverEntry[];
+    seenWindowEntries: IntersectionObserverEntry[];
+    seenWindowCallback?: IntersectionObserverCallback;
+    seenWindowObserver?: IntersectionObserver;
+    flushSeenWindowEntries(): void;
+    chatSeenEvents: CapturedEvent[];
+    offscreenRootVisible: boolean;
   }
 }
 
