@@ -1199,7 +1199,7 @@ test("DataChart reads the live chart axis token when the host updates styles", a
 test("rendered code, diff, stack trace and terminal text stay readable in every look and mode", async ({ page }) => {
   const titles = ["CodeBlock · code", "CodeBlock · diff", "CodeBlock · stack_trace", "CodeBlock · terminal", "DataChart · long_content"];
   await page.goto(contentGalleryUrl(titles), { waitUntil: "domcontentloaded" });
-  const frames = titles.map((title) => page.frameLocator(`iframe[title="${title}"]`));
+  const lineChart = page.frameLocator('iframe[title="DataChart · long_content"]');
   const ratio = (foreground: string, background: string) => {
     const luminance = (input: string) => {
       const rgb = input.match(/[\d.]+/g)?.slice(0, 3).map(Number);
@@ -1211,73 +1211,116 @@ test("rendered code, diff, stack trace and terminal text stay readable in every 
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   };
   for (const look of ["default", "focused", "notebook"]) {
-    await page.getByLabel("Look").selectOption(look);
     for (const mode of ["light", "dark"]) {
-      await page.getByLabel("Mode").selectOption(mode);
-      await Promise.all(frames.map((frame) => expect(frame.locator(`html[data-look="${look}"][data-mode="${mode}"]`)).toBeAttached()));
-      await Promise.all([
-        (async () => {
-          await Promise.all((["code", "diff"] as const).map(async (state) => {
-            const frame = page.frameLocator(`iframe[title="CodeBlock · ${state}"]`);
-            const code = frame.locator("pre code");
-            const syntax = code.locator("span[class*='text-code-']");
-            await Promise.all([expect(code).toBeVisible(), expect(syntax.first()).toBeAttached()]);
-            if (state === "diff") {
-              await Promise.all([expect(code).toContainText("const old"), expect(code).toContainText("const current")]);
-              const colors = await code.locator(":scope > span.block").evaluateAll((lines) => lines.filter((line) => line.textContent?.includes("const old") || line.textContent?.includes("const current")).map((line) => getComputedStyle(line.querySelector("span")!).color));
-              expect(colors).toHaveLength(2);
-              expect(colors[0]).not.toBe(colors[1]);
-            }
-            const colors = await syntax.evaluateAll((nodes) => nodes.filter((node) => node.textContent?.trim()).map((node) => ({ color: getComputedStyle(node).color, background: getComputedStyle(node.closest("pre")!).backgroundColor })));
-            expect(colors.length, `${look}/${mode}/${state} rendered syntax`).toBeGreaterThan(0);
-            for (const { color, background } of colors) expect(ratio(color, background), `${look}/${mode}/${state}: ${color} on ${background}`).toBeGreaterThanOrEqual(4.5);
-          }));
-          const stack = page.frameLocator('iframe[title="CodeBlock · stack_trace"]');
-          const stackColors = await stack.locator("button").evaluate((element) => ({ color: getComputedStyle(element.querySelector("span.text-code-foreground")!).color, background: getComputedStyle(element).backgroundColor }));
-          expect(ratio(stackColors.color, stackColors.background), `${look}/${mode}/stack trace`).toBeGreaterThanOrEqual(4.5);
-          const terminal = page.frameLocator('iframe[title="CodeBlock · terminal"]');
-          const terminalText = await terminal.locator("[role=region] pre span[class*='text-terminal-']").evaluateAll((nodes) => nodes.map((element) => ({ role: element.className, color: getComputedStyle(element).color, background: getComputedStyle(element.closest("[role=region]")!).backgroundColor })));
-          expect(terminalText.map(({ role }) => role)).toEqual(expect.arrayContaining(["text-terminal-success", "text-terminal-warning", "text-terminal-error", "text-terminal-info"]));
-          for (const { color, background } of terminalText) expect(ratio(color, background), `${look}/${mode}/terminal`).toBeGreaterThanOrEqual(4.5);
-
-          const traceTrigger = stack.getByRole("button");
-          const controls = await traceTrigger.getAttribute("aria-controls");
-          expect(controls).toBeTruthy();
-          await expect(stack.locator(`#${controls}`)).toBeAttached();
-        })(),
-        (async () => {
-          const lineChart = page.frameLocator('iframe[title="DataChart · long_content"]');
-          const chartTokens = await lineChart.locator("html").evaluate((html) => {
-            const style = getComputedStyle(html);
-            const rem = Number.parseFloat(style.fontSize);
-            return {
-              axisWidth: Number.parseFloat(style.getPropertyValue("--chart-axis-width")) * rem,
-              dotRadius: Number.parseFloat(style.getPropertyValue("--space-2")) * rem,
-              activeRadius: Number.parseFloat(style.getPropertyValue("--space-3")) * rem,
-            };
+      await test.step(`${look}/${mode}`, async () => {
+        if (mode === "light") await page.getByLabel("Look").selectOption(look);
+        await page.getByLabel("Mode").selectOption(mode);
+        const readPreviews = () => page.evaluate(({ titles, look, mode }) => {
+          const frameDocuments = new Map([...document.querySelectorAll("iframe")].map((frame) => [frame.title, frame.contentDocument]));
+          const previews = titles.map((title) => frameDocuments.get(title));
+          const pending = titles.filter((_, index) => {
+            const settings = previews[index]?.documentElement?.dataset;
+            return settings?.look !== look || settings.mode !== mode;
           });
-          const line = lineChart.locator(".recharts-line-curve");
-          const dot = lineChart.locator(".recharts-dot").first();
-          await Promise.all([
-            expect(line).toHaveAttribute("stroke", "var(--color-value)"),
-            expect(line).toHaveAttribute("stroke-width", "1"),
-            expect(dot).toHaveAttribute("stroke", "var(--color-value)"),
-            expect(dot).toHaveAttribute("fill", "var(--color-value)"),
-            expect(dot).toBeVisible(),
-          ]);
-          const position = await dot.evaluate((element) => ({ x: Number(element.getAttribute("cx")), radius: Number(element.getAttribute("r")) }));
-          expect(position.x).toBe(chartTokens.axisWidth);
-          expect(position.radius).toBe(chartTokens.dotRadius);
-          await lineChart.locator(".recharts-dot").nth(1).hover();
-          const activeDot = lineChart.locator(".recharts-active-dot circle").first();
-          await Promise.all([
-            expect(activeDot).toHaveAttribute("fill", "var(--color-value)"),
-            expect(activeDot).toHaveAttribute("stroke", "var(--foreground)"),
-            expect(lineChart.locator(".recharts-tooltip-cursor")).toHaveAttribute("stroke", "var(--border)"),
-          ]);
-          expect(Number(await activeDot.getAttribute("r"))).toBe(chartTokens.activeRadius);
-        })(),
-      ]);
+          if (pending.length) return { pending };
+
+          const [code, diff, stack, terminal, chart] = previews.map((preview) => preview!);
+          const blocks = [code, diff].map((preview) => preview.querySelector("pre code"));
+          const syntax = blocks.map((block) => [...block?.querySelectorAll("span[class*='text-code-']") ?? []]);
+          const visible = (element: Element | null) => {
+            if (!element?.checkVisibility({ visibilityProperty: true })) return false;
+            const { width, height } = element.getBoundingClientRect();
+            return width > 0 && height > 0;
+          };
+          const stackButton = stack.querySelector("button");
+          const stackText = stackButton?.querySelector("span.text-code-foreground");
+          const terminalSpans = [...terminal.querySelectorAll("[role=region] pre span[class*='text-terminal-']")];
+          const line = chart.querySelector(".recharts-line-curve");
+          const dot = chart.querySelector(".recharts-dot");
+          if (blocks.some((block) => !visible(block)) || syntax.some((spans) => !spans.length)) pending.push("code and diff syntax");
+          if (!stackButton || !stackText) pending.push("stack trace");
+          if (!terminalSpans.length) pending.push("terminal text");
+          if (!line || !visible(dot)) pending.push("chart line and dot");
+          if (pending.length) return { pending };
+
+          const surfaceColors = new Map<Element, string>();
+          const colors = (element: Element, surface: Element) => {
+            let background = surfaceColors.get(surface);
+            if (background === undefined) {
+              background = getComputedStyle(surface).backgroundColor;
+              surfaceColors.set(surface, background);
+            }
+            return { color: getComputedStyle(element).color, background };
+          };
+          const style = getComputedStyle(chart.documentElement);
+          const rem = Number.parseFloat(style.fontSize);
+          const traceControls = stackButton!.getAttribute("aria-controls");
+          return {
+            syntaxColors: syntax.map((spans) => spans.filter((span) => span.textContent?.trim()).map((span) => colors(span, span.closest("pre")!))),
+            diffText: blocks[1]!.textContent,
+            diffLineColors: [...blocks[1]!.querySelectorAll(":scope > span.block")]
+              .filter((line) => line.textContent?.includes("const old") || line.textContent?.includes("const current"))
+              .map((line) => getComputedStyle(line.querySelector("span")!).color),
+            stackColors: colors(stackText!, stackButton!),
+            traceControls,
+            traceContentAttached: !!traceControls && !!stack.getElementById(traceControls),
+            terminalText: terminalSpans.map((span) => ({
+              role: span.className,
+              ...colors(span, span.closest("[role=region]")!),
+            })),
+            lineStroke: line!.getAttribute("stroke"),
+            lineWidth: line!.getAttribute("stroke-width"),
+            dotStroke: dot!.getAttribute("stroke"),
+            dotFill: dot!.getAttribute("fill"),
+            dotX: Number(dot!.getAttribute("cx")),
+            dotRadius: Number(dot!.getAttribute("r")),
+            axisWidth: Number.parseFloat(style.getPropertyValue("--chart-axis-width")) * rem,
+            baseRadius: Number.parseFloat(style.getPropertyValue("--space-2")) * rem,
+            activeRadius: Number.parseFloat(style.getPropertyValue("--space-3")) * rem,
+          };
+        }, { titles, look, mode });
+
+        let preview: Awaited<ReturnType<typeof readPreviews>> | undefined;
+        await expect.poll(async () => {
+          preview = await readPreviews();
+          return preview.pending ?? [];
+        }, { message: `Previews apply ${look}/${mode} and render their content` }).toEqual([]);
+        if (!preview || preview.pending) throw new Error(`Previews could not be read for ${look}/${mode}`);
+
+        expect(preview.diffText).toContain("const old");
+        expect(preview.diffText).toContain("const current");
+        expect(preview.diffLineColors).toHaveLength(2);
+        expect(preview.diffLineColors[0]).not.toBe(preview.diffLineColors[1]);
+        for (const [index, colors] of preview.syntaxColors.entries()) {
+          const state = index === 0 ? "code" : "diff";
+          expect(colors.length, `${look}/${mode}/${state} rendered syntax`).toBeGreaterThan(0);
+          for (const { color, background } of colors) expect(ratio(color, background), `${look}/${mode}/${state}: ${color} on ${background}`).toBeGreaterThanOrEqual(4.5);
+        }
+        const { stackColors, traceControls, traceContentAttached, terminalText } = preview;
+        expect(ratio(stackColors.color, stackColors.background), `${look}/${mode}/stack trace`).toBeGreaterThanOrEqual(4.5);
+        expect(traceControls).toBeTruthy();
+        expect(traceContentAttached).toBe(true);
+        expect(terminalText.map(({ role }) => role)).toEqual(expect.arrayContaining(["text-terminal-success", "text-terminal-warning", "text-terminal-error", "text-terminal-info"]));
+        for (const { color, background } of terminalText) expect(ratio(color, background), `${look}/${mode}/terminal`).toBeGreaterThanOrEqual(4.5);
+
+        expect(preview.lineStroke, "chart line stroke").toBe("var(--color-value)");
+        expect(preview.lineWidth, "chart line stroke width").toBe("1");
+        expect(preview.dotStroke, "chart dot stroke").toBe("var(--color-value)");
+        expect(preview.dotFill, "chart dot fill").toBe("var(--color-value)");
+        expect(preview.dotX).toBe(preview.axisWidth);
+        expect(preview.dotRadius).toBe(preview.baseRadius);
+
+        await lineChart.locator(".recharts-dot").nth(1).hover();
+        await expect.poll(() => lineChart.locator("html").evaluate((html) => {
+          const dot = html.querySelector(".recharts-active-dot circle");
+          return {
+            fill: dot?.getAttribute("fill"),
+            stroke: dot?.getAttribute("stroke"),
+            radius: Number(dot?.getAttribute("r")),
+            cursorStroke: html.querySelector(".recharts-tooltip-cursor")?.getAttribute("stroke"),
+          };
+        })).toEqual({ fill: "var(--color-value)", stroke: "var(--foreground)", radius: preview.activeRadius, cursorStroke: "var(--border)" });
+      });
     }
   }
   const stackHeader = page.frameLocator('iframe[title="CodeBlock · stack_trace"]').locator("button");
