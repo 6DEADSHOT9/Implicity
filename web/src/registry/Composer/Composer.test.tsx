@@ -66,6 +66,24 @@ describe("Composer", () => {
     expect(entry.events).toContain("component_shown");
     expect(entry.events).toContain("component_seen");
   });
+  it("emits attachment_added once per new file, not for files already pending", async () => {
+    vi.stubGlobal("URL", { ...URL, createObjectURL: vi.fn(() => "blob:file"), revokeObjectURL: vi.fn() });
+    const recorder = recordingCapture();
+    render(<CaptureProvider sink={recorder.sink}><Composer attachments={[]} shortcuts={[]} /></CaptureProvider>);
+    const upload = screen.getByLabelText("Upload files");
+    const types = () => recorder.events.filter(({ name }) => name === "attachment_added").map((event) => "type" in event && event.type);
+    fireEvent.change(upload, { target: { files: [new File(["a"], "a.pdf", { type: "application/pdf" })] } });
+    expect(await screen.findByText("a.pdf")).toBeTruthy();
+    expect(types()).toEqual(["document"]);
+    fireEvent.change(upload, { target: { files: [new File(["b"], "b.png", { type: "image/png" })] } });
+    expect(await screen.findByText("b.png")).toBeTruthy();
+    expect(types()).toEqual(["document", "image"]);
+    fireEvent.change(upload, { target: { files: [
+      new File(["c"], "c.mp3", { type: "audio/mpeg" }), new File(["d"], "d", { type: "" }),
+    ] } });
+    expect(await screen.findByText("c.mp3")).toBeTruthy();
+    expect(types()).toEqual(["document", "image", "audio", "other"]);
+  });
   it("can keep drafts editable while preventing sends and hiding unsupported attachments", () => {
     const recorder = recordingCapture();
     const onAttachmentRejected = vi.fn();

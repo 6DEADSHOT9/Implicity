@@ -44,7 +44,9 @@ function copyLengths(source: Element, selection: Range) {
   let copied = 0;
   let total = 0;
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
-    if (node.parentElement?.closest('button, [data-slot="code-block-header"]')) continue;
+    // Skip text no selection can cover: controls, generated captions, and markup whitespace outside code.
+    if (node.parentElement?.closest('button, caption, [data-slot="code-block-header"]')) continue;
+    if (!node.data.trim() && !node.parentElement?.closest("pre")) continue;
     total += node.length;
     if (!selection.intersectsNode(node)) continue;
     const from = selection.startContainer === node ? selection.startOffset : 0;

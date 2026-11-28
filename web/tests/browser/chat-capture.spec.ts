@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { gunzipSync } from "node:zlib";
-import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
 
 test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
 
@@ -149,6 +149,93 @@ test("native copy measures the rendered answer and code without presentation con
   }
   expect(JSON.stringify(events)).not.toContain("copy sentinel");
   expect(JSON.stringify(events)).not.toContain(code);
+});
+
+const dragShapes: Record<string, string> = {
+  paragraphs: "First private paragraph.\n\nSecond private paragraph.\n\nThird private paragraph.",
+  "ending with a list": "Intro private paragraph.\n\n- alpha private item\n- beta private item",
+  "starting with a list": "- alpha private item\n- beta private item\n\nOutro private paragraph.",
+  "list only": "- alpha private item\n- beta private item\n- gamma private item",
+  "table only": "| One | Two |\n| --- | --- |\n| 1 | 2 |",
+  "code only": "```python\nprint('private code sentinel')\nprint('second private line')\n```",
+};
+
+async function openAnswer(page: Page, content: string) {
+  await stubConversations(page, [{ id: "assistant", role: "assistant", content }]);
+  await page.goto("/chat.html");
+  const answer = page.getByRole("article", { name: "Message" });
+  await expect(answer).toBeVisible();
+  return answer;
+}
+
+// Drags the real mouse from the first character of one visible text block to the last character of another.
+async function dragAnswer(page: Page, answer: Locator, from = 0, to = -1) {
+  const points = await answer.evaluate((root, [from, to]) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+      if (node.data.trim() && !node.parentElement?.closest('button, caption, [data-slot="code-block-header"]')) nodes.push(node);
+    }
+    const rect = (node: Text, offset: number) => {
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.setEnd(node, offset + 1);
+      return range.getBoundingClientRect();
+    };
+    const start = nodes.at(from)!;
+    const end = nodes.at(to)!;
+    const a = rect(start, start.data.search(/\S/));
+    const b = rect(end, end.data.trimEnd().length - 1);
+    return { startX: a.left + 1, startY: a.top + a.height / 2, endX: b.right - 1, endY: b.top + b.height / 2 };
+  }, [from, to]);
+  await page.mouse.move(points.startX, points.startY);
+  await page.mouse.down();
+  await page.mouse.move(points.endX, points.endY, { steps: 10 });
+  await page.mouse.up();
+  await page.keyboard.press("ControlOrMeta+c");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+}
+
+for (const [shape, content] of Object.entries(dragShapes)) {
+  test(`a real mouse drag over a whole answer of ${shape} records all`, async ({ context, page }) => {
+    const events = await watchEvents(context);
+    await dragAnswer(page, await openAnswer(page, content));
+    const code = shape === "code only";
+    await expect.poll(() => events.filter(({ event }) => event.endsWith("_copied")).map(({ event, properties }) => [event, properties.share_bucket]))
+      .toEqual([[code ? "code_copied" : "answer_copied", "all"]]);
+    expect(JSON.stringify(events)).not.toContain("private");
+  });
+}
+
+test("a real mouse drag over part of an answer follows the half threshold", async ({ context, page }) => {
+  const events = await watchEvents(context);
+  const answer = await openAnswer(page, "aaaaaaaaaaaaaaaaaaaa\n\nbbbbbbbbbbbbbbbbbbbb\n\ncccccccccccccccccccc");
+  await dragAnswer(page, answer, 0, 0);
+  await dragAnswer(page, answer, 0, 1);
+  await expect.poll(() => events.filter(({ event }) => event === "answer_copied").map(({ properties }) => properties.share_bucket))
+    .toEqual(["some", "most"]);
+});
+
+test("selecting only the table caption or only whitespace records nothing", async ({ context, page }) => {
+  const events = await watchEvents(context);
+  const answer = await openAnswer(page, "Intro paragraph.\n\n- alpha\n- beta\n\n| One | Two |\n| --- | --- |\n| 1 | 2 |");
+  for (const target of ["caption", "whitespace"] as const) {
+    await answer.evaluate((root, target) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode() as Text | null;
+      while (node && !(target === "caption" ? node.parentElement?.closest("caption") : !node.data.trim() && !node.parentElement?.closest("pre"))) node = walker.nextNode() as Text | null;
+      if (!node) throw new Error(`no ${target} text`);
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.setEnd(node, node.length);
+      window.getSelection()?.removeAllRanges();
+      window.getSelection()?.addRange(range);
+    }, target);
+    await page.keyboard.press("ControlOrMeta+c");
+  }
+  await dragAnswer(page, answer);
+  await expect.poll(() => events.filter(({ event }) => event.endsWith("_copied")).map(({ event, properties }) => [event, properties.share_bucket]))
+    .toEqual([["answer_copied", "all"]]);
 });
 
 test("stopping a displayed stream sends its elapsed seconds", async ({ context, page }) => {
