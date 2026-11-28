@@ -38,5 +38,7 @@ function ControlledPicker() {
 createRoot(document.getElementById("root")!).render(<BrowserCaptureProvider registry={registry} enabled>
   <ShortcutChips commands={[{ id: "search", label: "Search" }]} />
   <ControlledActions />
-  {new URLSearchParams(location.search).has("producers") && <><ControlledTable /><ControlledPicker /></>}
+  {/* Separate pages: the open picker is a modal dialog that hides the rest of the page. */}
+  {new URLSearchParams(location.search).has("table") && <ControlledTable />}
+  {new URLSearchParams(location.search).has("picker") && <ControlledPicker />}
 </BrowserCaptureProvider>);
