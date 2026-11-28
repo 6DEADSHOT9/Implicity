@@ -112,6 +112,37 @@ describe("useSeen", () => {
     expect(TestIntersectionObserver.instances.some((observer) => observer.root === root)).toBe(true);
   });
 
+  it("restarts the viewport dwell when one batch exits and re-enters", async () => {
+    const { capture, observer } = setup();
+    act(() => observer.setRatio(1));
+    await passTime(1000);
+    act(() => observer.deliver([0.4, 1]));
+    await passTime(2000);
+    expect(capture.events).toEqual([]);
+    await passTime(1000);
+    expect(capture.events).toEqual([seen]);
+  });
+
+  it("restarts the scroll-area dwell when one window batch exits and re-enters", async () => {
+    const capture = recordingCapture();
+    const view = render(<CaptureProvider sink={capture.sink}><ScrollProbe /></CaptureProvider>);
+    const root = view.container.querySelector("[data-scroll-root]")!;
+    const element = view.getByText("probe");
+    setVisible(element, true);
+    const rootObserver = TestIntersectionObserver.instances.find((observer) => observer.target === root)!;
+    const localObserver = TestIntersectionObserver.instances.find((observer) => observer.root === root)!;
+    const viewportObserver = TestIntersectionObserver.instances.filter((observer) => observer.root === null && observer.target === element).at(-1)!;
+    act(() => rootObserver.setRatio(1));
+    act(() => localObserver.setRatio(1));
+    act(() => viewportObserver.setRatio(1));
+    await passTime(1000);
+    act(() => viewportObserver.deliver([0.4, 1]));
+    await passTime(2000);
+    expect(capture.events).toEqual([]);
+    await passTime(1000);
+    expect(capture.events).toEqual([seen]);
+  });
+
   it("signals first displayability through the same visibility observation", async () => {
     const onVisible = vi.fn();
     const capture = recordingCapture();

@@ -892,6 +892,208 @@ def test_send_disconnect_persists_partial_answer_and_render_spec(tmp_path):
     assert app_store.get(MessageSpec, spec_id).session_id == SESSION_ID
 
 
+def test_blocked_asgi_23_send_disconnect_closes_and_persists_before_next_turn(tmp_path):
+    bind = create_engine(f"sqlite:///{tmp_path / 'chat-blocked-send.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    app_store = create_store("app", bind)
+    spec_id = save_message_spec(
+        {"registry_version": 2, "root": "card", "elements": {}}, app_store
+    )
+
+    class BlockedSendAgent(FakeAgent):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self.cancelled_calls = []
+
+        def send(self, _conversation_id, _message):
+            self.calls += 1
+            call = self.calls
+
+            async def parts():
+                if call == 1:
+                    yield {
+                        "type": "tool-input-start",
+                        "toolCallId": "render",
+                        "toolName": "mcp__implicity__render",
+                    }
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": "render",
+                        "output": {"id": spec_id},
+                    }
+                yield {
+                    "type": "text-delta",
+                    "id": "text",
+                    "delta": "Partial" if call == 1 else "Complete",
+                }
+                if call == 1:
+                    await anyio.sleep_forever()
+                yield {"type": "finish"}
+
+            return parts()
+
+        def cancel(self, _conversation_id):
+            self.cancelled_calls.append(self.calls)
+
+    agent = BlockedSendAgent()
+    app = create_app(chat_agent=agent, app_store_override=app_store)
+    conversation = create_conversation(app_store)
+    body = json.dumps({
+        "id": conversation.id,
+        "session_id": SESSION_ID,
+        "messages": [{"role": "user", "parts": [{"type": "text", "text": "Hello"}]}],
+    }).encode()
+    send_blocked = anyio.Event()
+    request_sent = False
+
+    async def receive():
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await send_blocked.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if (
+            message["type"] == "http.response.body"
+            and b'"delta":"Partial"' in message.get("body", b"")
+        ):
+            send_blocked.set()
+            await anyio.sleep_forever()
+
+    async def check():
+        await app(
+            {
+                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1", "method": "POST", "scheme": "http",
+                "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "server": ("test", 80), "client": ("test", 1234),
+            }, receive, send
+        )
+
+    anyio.run(check)
+    assistants = [
+        message
+        for message in app_store.list(Message)
+        if message.data["role"] == "assistant"
+    ]
+    assert len(assistants) == 1
+    assert assistants[0].data["content"] == "Partial"
+    assert assistants[0].data["message_spec_id"] == spec_id
+    assert app_store.get(MessageSpec, spec_id).session_id == SESSION_ID
+    assert agent.cancelled_calls == [1]
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/chat",
+            json={"id": conversation.id, "session_id": SESSION_ID, "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Again"}]}
+            ]},
+        )
+    assert "Complete" in response.text
+    assert agent.cancelled_calls == [1]
+
+
+def test_asgi_24_error_send_disconnect_does_not_duplicate_partial_reply(tmp_path):
+    bind = create_engine(f"sqlite:///{tmp_path / 'chat-error-send-disconnect.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    app_store = create_store("app", bind)
+    spec_id = save_message_spec(
+        {"registry_version": 2, "root": "card", "elements": {}}, app_store
+    )
+
+    class ErrorThenCompleteAgent(FakeAgent):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self.cancelled_calls = []
+
+        def send(self, _conversation_id, _message):
+            self.calls += 1
+            call = self.calls
+
+            async def parts():
+                if call == 1:
+                    yield {
+                        "type": "tool-input-start",
+                        "toolCallId": "render",
+                        "toolName": "mcp__implicity__render",
+                    }
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": "render",
+                        "output": {"id": spec_id},
+                    }
+                    yield {"type": "text-delta", "id": "text", "delta": "Partial"}
+                    raise RuntimeError("upstream failed")
+                yield {"type": "text-delta", "id": "text", "delta": "Complete"}
+                yield {"type": "finish"}
+
+            return parts()
+
+        def cancel(self, _conversation_id):
+            self.cancelled_calls.append(self.calls)
+
+    agent = ErrorThenCompleteAgent()
+    app = create_app(chat_agent=agent, app_store_override=app_store)
+    conversation = create_conversation(app_store)
+    body = json.dumps({
+        "id": conversation.id,
+        "session_id": SESSION_ID,
+        "messages": [{"role": "user", "parts": [{"type": "text", "text": "Hello"}]}],
+    }).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        if (
+            message["type"] == "http.response.body"
+            and b'"type":"error"' in message.get("body", b"")
+        ):
+            raise OSError("client disconnected during error")
+
+    async def check():
+        try:
+            await app(
+                {
+                    "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "http_version": "1.1", "method": "POST", "scheme": "http",
+                    "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                    "server": ("test", 80), "client": ("test", 1234),
+                }, receive, send
+            )
+        except ClientDisconnect:
+            pass
+
+    anyio.run(check)
+    assistants = [
+        message
+        for message in app_store.list(Message)
+        if message.data["role"] == "assistant"
+    ]
+    assert len(assistants) == 1
+    assert assistants[0].data["content"] == "Partial"
+    assert assistants[0].data["message_spec_id"] == spec_id
+    assert agent.cancelled_calls == []
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/chat",
+            json={"id": conversation.id, "session_id": SESSION_ID, "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Again"}]}
+            ]},
+        )
+    assert "Complete" in response.text
+    assert agent.cancelled_calls == []
+
+
 def test_api_disconnect_before_first_event_keeps_the_admitted_prompt(tmp_path):
     bind = create_engine(f"sqlite:///{tmp_path / 'chat-before-first-event.db'}")
     for metadata in METADATA.values():

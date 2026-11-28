@@ -28,21 +28,36 @@ class _AdmittedStreamingResponse(StreamingResponse):
         super().__init__(content, **kwargs)
         self.release = release
         self.on_disconnect = on_disconnect
+        self.disconnected = False
 
     async def __call__(self, scope, receive, send):
+        def mark_disconnected():
+            if not self.disconnected:
+                self.disconnected = True
+                self.on_disconnect()
+
+        async def track_disconnect():
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                mark_disconnected()
+            return message
+
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, track_disconnect, send)
         except BaseException:
-            self.on_disconnect()
-            close = getattr(self.body_iterator, "aclose", None)
-            if close:
-                try:
-                    await close()
-                except BaseException:
-                    pass
+            mark_disconnected()
             raise
         finally:
-            self.release()
+            try:
+                if self.disconnected:
+                    close = getattr(self.body_iterator, "aclose", None)
+                    if close:
+                        try:
+                            await close()
+                        except BaseException:
+                            pass
+            finally:
+                self.release()
 
 
 def _rendered_spec_id(value, depth=0):
@@ -307,6 +322,7 @@ def create_app(
             render_calls = set()
             rendered_spec_ids = []
             completed = False
+            result_handled = False
 
             def save_result():
                 assistant_message = save_message(
@@ -406,7 +422,7 @@ def create_app(
                             conversation_id,
                             session_id,
                         )
-                release()
+                result_handled = True
                 if persistence_failed:
                     stream_error = "Could not save the answer. Try again."
                 if stream_error:
@@ -420,7 +436,8 @@ def create_app(
                     yield 'data: {"type":"finish"}\n\n'
                     yield "data: [DONE]\n\n"
             finally:
-                if disconnect_state["disconnected"] and not completed:
+                if disconnect_state["disconnected"] and not result_handled:
+                    result_handled = True
                     if answer or rendered_spec_ids:
                         try:
                             save_result()

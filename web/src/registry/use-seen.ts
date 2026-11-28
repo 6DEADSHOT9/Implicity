@@ -92,21 +92,25 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
     const applyEntries = (entries: IntersectionObserverEntry[], fromViewport = false) => {
       const currentEntries = entries.filter(({ target }) => target === observedElement).sort((a, b) => a.time - b.time);
       if (!currentEntries.length) return;
-      if (fromViewport) viewportEntry = currentEntries.at(-1);
-      else localEntry = currentEntries.at(-1);
-      const entry = localEntry;
-      const visibleEntry = scrollRoot ? viewportEntry : localEntry;
-      if (!entry || !visibleEntry) return;
-      const rootWidth = scrollRoot?.clientWidth ?? window.innerWidth;
-      const rootHeight = scrollRoot?.clientHeight ?? window.innerHeight;
-      const tall = (entry.boundingClientRect?.height ?? 0) > rootHeight;
-      const coversHalfRoot = tall && (visibleEntry.intersectionRect?.width ?? 0) * (visibleEntry.intersectionRect?.height ?? 0) >= rootWidth * rootHeight / 2;
-      intersectionVisible = entry.isIntersecting && visibleEntry.isIntersecting && rootVisible && (visibleEntry.intersectionRatio >= SEEN_VISIBLE_RATIO || !!(tall && coversHalfRoot));
-      intersectionVisibleRef.current = intersectionVisible;
-      if (!intersectionVisible) {
-        resetStretch();
-        return;
+      for (const currentEntry of currentEntries) {
+        if (fromViewport) viewportEntry = currentEntry;
+        else localEntry = currentEntry;
+        const entry = localEntry;
+        const visibleEntry = scrollRoot ? viewportEntry : localEntry;
+        if (!entry || !visibleEntry) continue;
+        const rootWidth = scrollRoot?.clientWidth ?? window.innerWidth;
+        const rootHeight = scrollRoot?.clientHeight ?? window.innerHeight;
+        const tall = (entry.boundingClientRect?.height ?? 0) > rootHeight;
+        const coversHalfRoot = tall && (visibleEntry.intersectionRect?.width ?? 0) * (visibleEntry.intersectionRect?.height ?? 0) >= rootWidth * rootHeight / 2;
+        intersectionVisible = entry.isIntersecting && visibleEntry.isIntersecting && rootVisible && (visibleEntry.intersectionRatio >= SEEN_VISIBLE_RATIO || !!(tall && coversHalfRoot));
+        intersectionVisibleRef.current = intersectionVisible;
+        if (!intersectionVisible) {
+          resetStretch();
+        } else if (visibleSince === undefined) {
+          visibleSince = Math.max(entry.time, visibleEntry.time);
+        }
       }
+      if (!intersectionVisible || visibleSince === undefined) return;
 
       const latestVisible = observedElement.checkVisibility({ opacityProperty: true, visibilityProperty: true });
       if (!latestVisible) {
@@ -117,7 +121,6 @@ export function useSeen({ component, defaultState, slot, onVisible }: { componen
         return;
       }
 
-      if (visibleSince === undefined) visibleSince = Math.max(entry.time, visibleEntry.time);
       notifyVisible();
       if (needsFreshSample) {
         needsFreshSample = false;
