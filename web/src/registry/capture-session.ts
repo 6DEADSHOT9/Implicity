@@ -7,9 +7,10 @@ export type SessionEvent = { name: "session_started" | "session_ended"; mode: "l
 export type SessionStamp = { session_id: string; timestamp: number };
 export type SessionStore = {
   getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
+  setItem(key: string, value: string, requirePersistence?: boolean): boolean;
+  removeItem(key: string): boolean;
   keys(): string[];
+  isMemoryOnly?(key: string): boolean;
 };
 /**
  * Runs `critical` exclusively across this origin's tabs. The returned promise, if any, settles
@@ -29,38 +30,72 @@ export const SESSION_RECORD_PREFIX = "implicity.session.record.";
 export const SESSION_ENDED_PREFIX = "implicity.session.ended.";
 const END_LOCK_PREFIX = "implicity.session.end.";
 const KEEP_ENDED_MILLISECONDS = 7 * 24 * 60 * 60 * 1000;
+const END_RETRY_MILLISECONDS = 1000;
 /** The id this page (this frame's realm) has claimed, so mounting a provider twice never looks like a copied tab. */
 const thisPage: { claimed?: string } = {};
 
 /**
  * Wraps browser storage so that storage that is missing or throws (embedded
  * contexts, privacy modes, a full quota) falls back to memory instead of
- * breaking capture or the page. Once a write fails, this tab's value in memory
- * stays authoritative for that key until a later write succeeds, so a stale
- * readable value can never replace it.
+ * breaking capture or the page. Unsaved writes take precedence over older
+ * values, but a successful read of a missing persisted key honors deletion.
  */
 export function safeStore(open: () => Storage): SessionStore {
-  const memory = new Map<string, string>();
-  const unsaved = new Set<string>();
+  const memory = new Map<string, { value: string; persisted: boolean; unsaved: boolean }>();
+  const isMemoryOnly = (key: string) => memory.get(key)?.persisted === false;
   return {
     getItem(key) {
-      if (unsaved.has(key)) return memory.get(key) ?? null;
-      try { return open().getItem(key) ?? memory.get(key) ?? null; } catch { return memory.get(key) ?? null; }
+      const cached = memory.get(key);
+      try {
+        const value = open().getItem(key);
+        if (value !== null) {
+          if (cached?.unsaved) {
+            cached.persisted = true;
+            return cached.value;
+          }
+          memory.set(key, { value, persisted: true, unsaved: false });
+          return value;
+        }
+        if (cached?.persisted === false) return cached.value;
+        memory.delete(key);
+        return null;
+      } catch {
+        return cached?.value ?? null;
+      }
     },
-    setItem(key, value) {
-      memory.set(key, value);
-      try { open().setItem(key, value); unsaved.delete(key); } catch { unsaved.add(key); }
+    setItem(key, value, requirePersistence = false) {
+      try {
+        open().setItem(key, value);
+        memory.set(key, { value, persisted: true, unsaved: false });
+      } catch {
+        if (requirePersistence) return false;
+        memory.set(key, { value, persisted: memory.get(key)?.persisted ?? false, unsaved: true });
+      }
+      return true;
     },
     removeItem(key) {
+      try { open().removeItem(key); } catch { if (!isMemoryOnly(key)) return false; }
       memory.delete(key);
-      unsaved.delete(key);
-      try { open().removeItem(key); } catch { /* nothing to remove */ }
+      return true;
     },
     keys() {
-      const keys = new Set(memory.keys());
-      try { const storage = open(); for (let index = 0; index < storage.length; index += 1) { const key = storage.key(index); if (key !== null) keys.add(key); } } catch { /* memory only */ }
+      const keys = new Set<string>();
+      try {
+        const storage = open();
+        for (let index = 0; index < storage.length; index += 1) {
+          const key = storage.key(index);
+          if (key !== null) keys.add(key);
+        }
+      } catch {
+        return [...memory.keys()];
+      }
+      for (const key of memory.keys()) {
+        if (isMemoryOnly(key)) keys.add(key);
+        else if (!keys.has(key)) memory.delete(key);
+      }
       return [...keys];
     },
+    isMemoryOnly,
   };
 }
 
@@ -97,8 +132,8 @@ export function readDisplay(): SessionDisplay {
  *   Web Lock for that session id and is recorded in its own key, which no
  *   other write touches, so a stale write cannot undo it. Each session's record
  *   has its own key, written only by the tab that owns the session, so tabs
- *   never overwrite each other's records. Without Web Locks, a page claims only
- *   its own tab's session. An end is marked only once a sink has accepted it.
+ *   never overwrite each other's records. The sink marks a validated end just
+ *   before dispatch. Without Web Locks, a page claims only its own tab's session.
  * - A tab that inherits another live tab's id (a duplicated tab, or one opened
  *   with copied session storage) gets its own id. The top page marks its tab
  *   record released at `pagehide`, so a reload can tell itself from a copy.
@@ -107,8 +142,8 @@ export function readDisplay(): SessionDisplay {
 export function createSessionHolder({ tab, shared, emit, now = () => Date.now(), display = readDisplay, idleMilliseconds = actions.session_idle_milliseconds, top = true, lock = browserLock(), newId = () => crypto.randomUUID(), page = thisPage }: {
   tab: SessionStore;
   shared: SessionStore;
-  /** Sends a session event; returns whether a sink accepted it. */
-  emit: (event: SessionEvent, stamp: SessionStamp) => boolean;
+  /** Dispatches a validated event only if its optional claim succeeds. */
+  emit: (event: SessionEvent, stamp: SessionStamp, claim?: () => boolean) => boolean;
   now?: () => number;
   display?: () => SessionDisplay;
   idleMilliseconds?: number;
@@ -121,6 +156,7 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   const listeners = new Set<() => void>();
   /** Ids whose end claim is waiting for its lock: not rescheduled or re-requested until it settles. */
   const pending = new Set<string>();
+  const retryAt = new Map<string, number>();
   let current = claimTab();
 
   function parse<T>(key: string, store: SessionStore): T | undefined {
@@ -135,6 +171,7 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   function update(id: string, change: (record: SessionRecord) => SessionRecord) { const record = read(id); if (record) write(change(record)); }
   function notify() { for (const listener of listeners) listener(); }
   function isIdle(record: SessionRecord, at = now()) { return at - record.lastActivity >= idleMilliseconds; }
+  function canClaim(id: string) { return !pending.has(id) && (lock !== null || id === current); }
 
   function claimTab(): string {
     const saved = readTab();
@@ -152,22 +189,31 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   function sync() { const saved = readTab(); if (saved) current = saved.id; }
 
   function claimEnd(id: string) {
-    if (pending.has(id)) return;
+    let retry = true;
     const critical = () => {
+      // Pruning removes the record before its marker. Check in the reverse order.
+      if (isEnded(id)) {
+        retry = false;
+        return;
+      }
       const record = read(id);
-      if (!record || isEnded(id) || !isIdle(record)) return;
+      if (!record || !isIdle(record)) {
+        retry = false;
+        return;
+      }
       const stamp = { session_id: id, timestamp: Math.max(record.lastActivity, record.lastEvent) };
-      // Marked only once accepted: a page that cannot send leaves the end for one that can.
-      if (!emit({ name: "session_ended", mode: record.mode, text_scale: record.textScale, local_hour_bucket: record.localHourBucket }, stamp)) return;
-      shared.setItem(SESSION_ENDED_PREFIX + id, JSON.stringify({ at: stamp.timestamp }));
+      const requirePersistence = !shared.isMemoryOnly?.(SESSION_RECORD_PREFIX + id);
+      const claim = () => shared.setItem(SESSION_ENDED_PREFIX + id, JSON.stringify({ at: stamp.timestamp }), requirePersistence);
+      retry = !emit({ name: "session_ended", mode: record.mode, text_scale: record.textScale, local_hour_bucket: record.localHourBucket }, stamp, claim);
     };
+    const backOff = () => { if (retry) retryAt.set(id, now() + END_RETRY_MILLISECONDS); };
     if (!lock) {
-      // No cross-tab coordination: only this tab's own session, which no other tab shares.
-      if (id === current) critical();
+      critical();
+      backOff();
       return;
     }
     pending.add(id);
-    const settle = () => { pending.delete(id); notify(); };
+    const settle = () => { backOff(); pending.delete(id); notify(); };
     const request = lock(END_LOCK_PREFIX + id, critical);
     if (request) void request.then(settle, settle);
     else settle();
@@ -177,27 +223,29 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
     get id() { sync(); return current; },
     /** Milliseconds until the next unfinished, unclaimed session in this origin goes idle, or Infinity. */
     remaining() {
+      sync();
       const at = now();
-      const deadlines = recordIds().filter((id) => !pending.has(id) && !isEnded(id)).flatMap((id) => {
+      const deadlines = recordIds().filter((id) => canClaim(id) && !isEnded(id)).flatMap((id) => {
         const record = read(id);
-        return record ? [record.lastActivity + idleMilliseconds - at] : [];
+        return record ? [Math.max(record.lastActivity + idleMilliseconds, retryAt.get(id) ?? at) - at] : [];
       });
       return deadlines.length ? Math.max(0, Math.min(...deadlines)) : Number.POSITIVE_INFINITY;
     },
     /** Claims an end for every session that has been idle for the threshold, and prunes old ended ones. Starts nothing. */
     expireIdle() {
+      sync();
       const at = now();
+      for (const [id, deadline] of retryAt) if (deadline <= at) retryAt.delete(id);
       for (const id of recordIds()) {
         const record = read(id);
         if (!record) continue;
         if (isEnded(id)) {
-          if (at - record.lastActivity >= KEEP_ENDED_MILLISECONDS) { shared.removeItem(SESSION_RECORD_PREFIX + id); shared.removeItem(SESSION_ENDED_PREFIX + id); }
-        } else if (isIdle(record, at)) claimEnd(id);
+          if (at - record.lastActivity >= KEEP_ENDED_MILLISECONDS && shared.removeItem(SESSION_RECORD_PREFIX + id)) shared.removeItem(SESSION_ENDED_PREFIX + id);
+        } else if (canClaim(id) && !retryAt.has(id) && isIdle(record, at)) claimEnd(id);
       }
     },
     /** Before any event is stamped: ends idle sessions, rotates an idle or ended one, and starts the current one once. */
     ensureActive() {
-      sync();
       holder.expireIdle();
       const record = read(current);
       if (record && !isEnded(current) && !isIdle(record)) return;

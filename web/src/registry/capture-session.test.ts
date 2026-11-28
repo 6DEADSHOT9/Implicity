@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import actions from "../../../contracts/actions.json" with { type: "json" };
-import { createSessionHolder, watchSession, type SessionEvent, type SessionLock, type SessionStamp, type SessionStore } from "./capture-session";
+import { createSessionHolder, safeStore, SESSION_ENDED_PREFIX, SESSION_RECORD_PREFIX, watchSession, type SessionEvent, type SessionLock, type SessionStamp, type SessionStore } from "./capture-session";
 
 const idle = actions.session_idle_milliseconds;
 type Sent = SessionEvent & SessionStamp;
@@ -10,8 +10,8 @@ type MemoryStore = SessionStore & { dump(): Map<string, string> };
 function memoryStore(from?: MemoryStore): MemoryStore {
   const values = new Map(from?.dump());
   return {
-    getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); },
-    removeItem: (key) => { values.delete(key); }, keys: () => [...values.keys()], dump: () => values,
+    getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); return true; },
+    removeItem: (key) => { values.delete(key); return true; }, keys: () => [...values.keys()], dump: () => values,
   };
 }
 
@@ -23,8 +23,8 @@ function tabView(store: MemoryStore) {
   let frozen: Map<string, string> | undefined;
   const view: SessionStore = {
     getItem: (key) => frozen ? frozen.get(key) ?? null : store.getItem(key),
-    setItem: (key, value) => { frozen?.set(key, value); store.setItem(key, value); },
-    removeItem: (key) => { frozen?.delete(key); store.removeItem(key); },
+    setItem: (key, value) => { frozen?.set(key, value); return store.setItem(key, value); },
+    removeItem: (key) => { frozen?.delete(key); return store.removeItem(key); },
     keys: () => frozen ? [...frozen.keys()] : store.keys(),
   };
   return { view, freeze: () => { frozen = new Map(store.dump()); }, thaw: () => { frozen = undefined; } };
@@ -45,7 +45,7 @@ let ids: number;
 function page({ tab = memoryStore(), top = true, lock = grantedLock, store = shared, accepts = () => true }: { tab?: MemoryStore; top?: boolean; lock?: SessionLock | null; store?: SessionStore; accepts?: () => boolean } = {}) {
   const holder = createSessionHolder({
     tab, shared: store, top, page: {}, display: () => ({ mode: "dark", textScale: 4 }),
-    emit: (event, stamp) => { if (!accepts()) return false; sent.push({ ...event, ...stamp }); return true; },
+    emit: (event, stamp, claim) => { if (!accepts() || (claim && !claim())) return false; sent.push({ ...event, ...stamp }); return true; },
     newId: () => `00000000-0000-4000-8000-${String((ids += 1)).padStart(12, "0")}`,
     lock,
   });
@@ -63,6 +63,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date(2026, 10, 28, 9, 0, 0));
   sent = [];
   shared = memoryStore();
+  localStorage.clear();
   ids = 0;
 });
 
@@ -168,6 +169,50 @@ describe("session lifecycle across pages and tabs", () => {
     expect(ends().sort()).toEqual(["01", "02"]);
   });
 
+  it("does not recover a session record from memory after another page prunes it", () => {
+    const owner = page({ store: safeStore(() => localStorage) });
+    owner.holder.ensureActive();
+    const id = owner.holder.id;
+    const peer = page({ store: safeStore(() => localStorage) });
+    vi.advanceTimersByTime(idle);
+    peer.holder.expireIdle();
+    expect(ends()).toEqual(["01"]);
+
+    vi.setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+    peer.holder.expireIdle();
+    expect(localStorage.getItem(SESSION_RECORD_PREFIX + id)).toBeNull();
+    expect(localStorage.getItem(SESSION_ENDED_PREFIX + id)).toBeNull();
+    owner.holder.ensureActive();
+    expect(owner.holder.id).not.toBe(id);
+    expect(ends()).toEqual(["01"]);
+  });
+
+  it("defers dispatch until one of the serialized claimants can persist the end marker", async () => {
+    const closed = page({ store: safeStore(() => localStorage) });
+    closed.holder.ensureActive();
+    const marker = SESSION_ENDED_PREFIX + closed.holder.id;
+    const write = Storage.prototype.setItem;
+    const fault = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === marker) throw new DOMException("Storage is full", "QuotaExceededError");
+      write.call(this, key, value);
+    });
+    try {
+      const held = heldLock();
+      vi.advanceTimersByTime(idle);
+      page({ store: safeStore(() => localStorage), lock: held.lock }).holder.expireIdle();
+      page({ store: safeStore(() => localStorage), lock: held.lock }).holder.expireIdle();
+      expect(held.queue).toHaveLength(2);
+      await held.grant();
+      expect(ends()).toEqual([]);
+      expect(localStorage.getItem(marker)).toBeNull();
+    } finally {
+      fault.mockRestore();
+    }
+    page({ store: safeStore(() => localStorage) }).holder.expireIdle();
+    page({ store: safeStore(() => localStorage) }).holder.expireIdle();
+    expect(ends()).toEqual(["01"]);
+  });
+
   it("queues one claim while its lock is held, rotates meanwhile, and ends once when the lock settles", async () => {
     const held = heldLock();
     const tab = page({ lock: held.lock });
@@ -195,7 +240,7 @@ describe("session lifecycle across pages and tabs", () => {
     await held.grant();
     expect(ends()).toEqual([]);
     capturing = true;
-    vi.advanceTimersByTime(0);
+    vi.advanceTimersByTime(1000);
     await held.grant();
     expect(ends()).toEqual(["01"]);
     stop();
@@ -221,11 +266,34 @@ describe("session lifecycle across pages and tabs", () => {
     closed.holder.ensureActive();
     vi.advanceTimersByTime(idle);
     const withoutLocks = page({ lock: null });
-    withoutLocks.holder.ensureActive();
+    const stop = watchSession(withoutLocks.holder);
     expect(ends()).toEqual([]);
+    expect(withoutLocks.holder.remaining()).toBe(idle);
     vi.advanceTimersByTime(idle);
-    withoutLocks.holder.expireIdle();
     expect(ends()).toEqual(["02"]);
+    expect(vi.getTimerCount()).toBe(0);
+    stop();
+  });
+
+  it("backs off refused ends and delivers one when the sink recovers", () => {
+    const accepts = vi.fn(() => true);
+    const tab = page({ accepts });
+    const stop = watchSession(tab.holder);
+    accepts.mockReturnValue(false);
+    try {
+      vi.advanceTimersByTime(idle + 100);
+      expect(accepts).toHaveBeenCalledTimes(2);
+      expect(ends()).toEqual([]);
+      tab.holder.expireIdle();
+      expect(accepts).toHaveBeenCalledTimes(2);
+
+      accepts.mockReturnValue(true);
+      vi.advanceTimersByTime(900);
+      expect(ends()).toEqual(["01"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
+    }
   });
 
   it("gives a duplicated tab its own id, with one start per id", () => {

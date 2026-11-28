@@ -11,7 +11,7 @@ export type EventName = Event["name"];
 export type CapturedEvent<N extends EventName = EventName> = N extends EventName ? Omit<Extract<Event, { name: N }>, SharedField> : never;
 export type CaptureSink = (event: CapturedEvent, producer?: string) => void;
 /** The wrapper's own sink: session events carry the stamp of the session they belong to. */
-type SessionCapture = (event: CapturedEvent, producer?: string, stamp?: SessionStamp) => boolean;
+type SessionCapture = (event: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => boolean;
 export type AppIdType = "command" | "kind" | "proposal" | "decision";
 export type CaptureRegistry = { version: number; entries: ReadonlyMap<string, { meta: Pick<SkeletonEntry["meta"], "slots" | "defaultStates" | "commands"> }> };
 export type CaptureContextValue = Pick<Event, "session_id" | "layout_version"> & Pick<Partial<Event>, "conversation_id" | "kind">;
@@ -54,7 +54,7 @@ export function createValidatedCapture({ context: contextSource, registry, send,
       window.addEventListener("pointerdown", (event) => { inputType.current = ["mouse", "touch", "pen"].includes(event.pointerType) ? event.pointerType as typeof inputType.current : "mouse"; }, { passive: true });
     }
   }
-  return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp) => {
+  return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
     if (isExcludedEvent(fields.name)) return false;
     const context = typeof contextSource === "function" ? contextSource() : contextSource;
     const event = {
@@ -71,6 +71,7 @@ export function createValidatedCapture({ context: contextSource, registry, send,
       input_type: inputType.current,
     } as Event;
     if (!builtInValidator(event) || !hasRegistryValues(event, registry, ids, producer)) return false;
+    if (claim && !claim()) return false;
     send(event, producer);
     return true;
   };
@@ -134,7 +135,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
   const captureRef = useRef<SessionCapture>(() => false);
   const liveRef = useRef<SessionCapture>(() => false);
   const holder = useMemo(() => active
-    ? createSessionHolder({ tab: safeStore(() => sessionStorage), shared: safeStore(() => localStorage), top: window.top === window, emit: (event, stamp) => captureRef.current(event, undefined, stamp) })
+    ? createSessionHolder({ tab: safeStore(() => sessionStorage), shared: safeStore(() => localStorage), top: window.top === window, emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim) })
     : undefined, [active]);
   const sink = useMemo<CaptureSink>(() => {
     if (!holder) {
@@ -190,7 +191,7 @@ export function createPostHogCapture(context: CaptureContextValue | (() => Captu
     return client;
   });
   return createValidatedCapture({ context, registry, ids, send: (event) => {
-    // The store's own event time is what the event source groups by, so it matches the contract timestamp (a late end is in the past).
+    // Give the SDK the contract timestamp. The collector may adjust the store time for clock skew.
     const options = { timestamp: new Date(event.timestamp), ...(event.name === "session_ended" ? { send_instantly: true, transport: "sendBeacon" as const } : {}) };
     void posthogClient?.then((client) => client.capture(event.name, event as unknown as Record<string, unknown>, options));
   } });

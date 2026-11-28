@@ -190,9 +190,10 @@ describe("browser capture provider", () => {
   });
 
   it("rotates to a new id after idle when storage keeps returning an old record but writes fail", async () => {
-    mount();
+    const view = mount();
     click();
     const before = await sent();
+    const persistedId = before[0].session_id;
     // From here on the browser keeps returning these old values, and every write throws.
     const snapshot = new Map([sessionStorage, localStorage].flatMap((storage) => Object.keys(storage).map((key) => [key, storage.getItem(key)!] as const)));
     const full = () => { throw new DOMException("full", "QuotaExceededError"); };
@@ -206,14 +207,27 @@ describe("browser capture provider", () => {
       act(() => { vi.advanceTimersByTime(idle); });
       click();
       const events = await sent();
-      expect(events.slice(before.length).map(({ name }) => name)).toEqual(["search_used", "session_ended", "session_started", "search_used", "session_ended", "session_started", "search_used"]);
+      expect(events.slice(before.length).map(({ name }) => name)).toEqual(["search_used", "session_started", "search_used", "session_ended", "session_started", "search_used"]);
       const starts = events.filter(({ name }) => name === "session_started").map(({ session_id }) => session_id);
       expect(new Set(starts).size).toBe(starts.length);
       const ends = events.filter(({ name }) => name === "session_ended").map(({ session_id }) => session_id);
+      expect(ends).toEqual([starts[1]]);
       expect(new Set(ends).size).toBe(ends.length);
       expectNothingAfterEnd(events);
     } finally {
       for (const [target, name, descriptor] of targets) if (descriptor) Object.defineProperty(target, name, descriptor);
+    }
+    expect(localStorage.getItem(SESSION_ENDED_PREFIX + persistedId)).toBeNull();
+    view.unmount();
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+      locks: { request: async (_name: string, critical: () => void) => { critical(); } },
+    }));
+    try {
+      mount();
+      mount();
+      expect((await sent()).filter(({ name, session_id }) => name === "session_ended" && session_id === persistedId)).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
@@ -229,7 +243,7 @@ describe("browser capture provider", () => {
     expectNothingAfterEnd(events);
   });
 
-  it("stamps a late end at the session's last activity, in the event and for the store", async () => {
+  it("stamps a late end at the session's last activity in the event and SDK argument", async () => {
     mount();
     vi.advanceTimersByTime(60_000);
     click();
