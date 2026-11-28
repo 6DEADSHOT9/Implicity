@@ -54,7 +54,7 @@ export function App() {
       {notice && <ChangeNotice
         decision_id={notice.id}
         title={`Long answers changed to ${notice.to}`}
-        reason="The canned counts show frequent expansions in coding chats."
+        reason={notice.reason}
         onShown={() => request(`/notices/${notice.id}/shown`, { method: "POST" }).then(() => undefined)}
         onKeep={() => { void answer("keep"); }}
         onUndo={() => { void answer("undo"); }}

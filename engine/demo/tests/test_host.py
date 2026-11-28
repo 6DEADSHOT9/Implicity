@@ -34,6 +34,7 @@ def test_undo_blocks_value_after_returning_to_automatic() -> None:
     assert client.post(f"/decisions/{notice['id']}/undo").json()["status"] == "admitted"
     assert client.get("/state?kind=coding").json()["values"]["long_answers"] == "folded"
     assert client.post("/demo/automatic").json()["status"] == "admitted"
+    assert client.get("/state?kind=coding").json()["values"]["long_answers"] == "folded"
     assert client.post("/demo/session").json()["status"] == "no_change"
 
 

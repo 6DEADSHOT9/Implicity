@@ -1,8 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChangeNotice } from "../src";
-import { useChangeNotice } from "../src/useChangeNotice";
+import { ChangeNotice, useChangeNotice, type UseChangeNoticeOptions } from "../src";
 
 const visibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
 afterEach(() => {
@@ -67,12 +66,13 @@ describe("ChangeNotice", () => {
 
   it("reports shown once only after half-visible in a visible document", async () => {
     vi.stubGlobal("IntersectionObserver", ControlledIntersectionObserver);
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     const onShown = vi.fn(async () => {});
     const onKeep = vi.fn();
     const onUndo = vi.fn();
     function Probe() {
-      const notice = useChangeNotice({ decision_id: "dec_1", onShown, onKeep, onUndo });
+      const options: UseChangeNoticeOptions = { decision_id: "dec_1", onShown, onKeep, onUndo };
+      const notice = useChangeNotice(options);
       return <section ref={notice.ref}>
         {notice.error && <p role="alert">Could not confirm.</p>}
         <button disabled={!notice.canKeep} onClick={notice.keep}>Keep</button>
@@ -88,16 +88,16 @@ describe("ChangeNotice", () => {
     expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(onUndo).toHaveBeenCalledOnce();
+    observer.show(0);
+    expect(onShown).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Keep" })).toBeDisabled();
     observer.show(0.49);
     expect(onShown).not.toHaveBeenCalled();
-    observer.show(0.75);
-    expect(onShown).not.toHaveBeenCalled();
-
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
-    document.dispatchEvent(new Event("visibilitychange"));
+    expect(screen.getByRole("button", { name: "Keep" })).toBeDisabled();
+    observer.show(0.5);
     await waitFor(() => expect(onShown).toHaveBeenCalledOnce());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Keep" })).toBeEnabled());
     observer.show(0.9);
-    document.dispatchEvent(new Event("visibilitychange"));
     expect(onShown).toHaveBeenCalledOnce();
   });
 

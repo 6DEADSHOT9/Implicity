@@ -38,6 +38,7 @@ describe("engine demo", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Keep" }).getAttribute("disabled")).toBeNull());
     const shownRequest = fetchMock.mock.calls.findIndex(([input]) => String(input) === "/notices/dec_1/shown");
     expect(shownRequest).toBeGreaterThanOrEqual(0);
+    expect(await screen.findByText("Evidence qualified.")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Keep" }));
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/decisions/dec_1/keep", { method: "POST" }));
