@@ -269,9 +269,9 @@ The Act layer lets Implicity do things for the person, always by proposal and al
 
 The person agrees once at onboarding, can see and correct everything afterwards, and can step outside it for any conversation.
 
-**Onboarding.** A short intro, then one screen with three switches, all on, each explained in one line: memory, deleted drafts, and state inference. The screen also says a typing profile is kept. It asks nothing else. Device context sets the first look, and everything else is learned.
+**Onboarding.** A short intro, then one screen with three switches, all on, each explained in one line: memory, deleted drafts, and state inference. The screen also says a typing profile is kept. It asks nothing else. The choices are saved by the memory module, so the person agrees once on any browser. In Stage 1 the first look follows the system's dark or light setting; mapping text size and touch to the first look is later work (#166). Everything else is learned.
 
-**Temporary chat.** A chat that sends no behaviour events, saves no memory, reads no drafts and feeds no inference.
+**Temporary chat.** A chat that sends no behaviour events, saves no memory, reads no drafts and feeds no inference. It is kept only while it is open: it never appears in the person's chats, it is deleted when they leave it, and a daily cleanup removes any left older than a day.
 
 **Data controls, in Settings.**
 
@@ -283,7 +283,7 @@ The person agrees once at onboarding, can see and correct everything afterwards,
 | Export | Everything, as a file |
 | Uses | A read-only list of what Implicity does with what it infers |
 
-**Access.** Open from the machine itself. A passcode is required from any other device on the network.
+**Access.** Open from the machine itself. A passcode is required from any other device on the network. Containers on the same machine count as the machine itself, like any local process. Stage 1 publishes the app on loopback only and ships no network ingress; a secure ingress for other devices, with TLS and the passcode, is later work (#165). Implicity's MCP server is reachable only on the stack's internal network, never through a published port (ADR 0030).
 
 **Protection at rest.** The database is not encrypted by Implicity; the machine's own disk encryption is relied on. Encryption is required before any hosted version.
 
@@ -297,7 +297,7 @@ Hermes is the agent, and it can draft and request but never apply.
 
 **The model.** Every model call goes through Hermes, with no exceptions. Codex is set in Hermes's configuration, so switching provider is a Hermes setting and Implicity's code never names one.
 
-**Tools.** The Implicity backend runs one MCP server, and Hermes connects to it like any other tool server. The tools are independent of Hermes, so a different runtime could use them unchanged.
+**Tools.** The Implicity backend runs one MCP server, and Hermes connects to it like any other tool server, over the stack's internal network only. Hermes's own connections to other MCP servers are its configuration and are unaffected. The tools are independent of Hermes, so a different runtime could use them unchanged.
 
 | Tool | What it does |
 | --- | --- |

@@ -124,7 +124,7 @@ A field that does not apply to an event is left out, never sent as null. A suspe
 - `seconds_since_answer` is null when the message is edited before an answer began.
 - The kinds of chat in a session summary are a list of distinct kind ids; an unknown kind is left out.
 
-**Turn summary.** `turn_summary` is sent once per turn and covers the message being written and the answer being read.
+**Turn summary.** `turn_summary` is sent once per turn and covers the message being written and the answer being read. A turn ends at the person's first action after its answer has finished: any key press, pointer press or the next message. A turn whose answer never finishes, because it was stopped, failed or the session ended first, is summarised at the next message or at session end, with its reading statistics null. Each message has one summary: a regenerated answer belongs to the same turn, its reading covers whichever answer was on screen, and regenerating never sends a second summary.
 
 | Group | Statistics |
 | --- | --- |
@@ -132,7 +132,7 @@ A field that does not apply to an event is left out, never sent as null. A suspe
 | Reading | Time on the answer, furthest point reached, scroll-backs, time before the next action |
 | Pointer | Distance travelled, hesitations before a click, misses on small targets |
 
-**Session summary.** `session_summary` is sent when the session ends or goes idle: duration, active time, turns, kinds of chat used, local hour bucket, weekday or weekend, and the session's typing statistics.
+**Session summary.** `session_summary` is sent when the session ends or goes idle: duration, active time, turns, kinds of chat used, local hour bucket, weekday or weekend, and the session's typing statistics. A session that began before turn and session summaries existed has no recorded start time or weekday, so it ends with `session_ended` and no `session_summary`; its later turns are still summarised. This is a one-time gap at the upgrade.
 
 ## Features and dimensions
 
@@ -393,6 +393,7 @@ Every offer to the person, including a dimension change under `change_policy: pr
 | `GET /history` | Past decisions and their reasons |
 | `POST /sessions/{id}/exclude` | Exclude a marked session |
 | `POST /drafts` | A deleted draft's text, stored locally for 30 days |
+| `GET /consent`, `PUT /consent` | The person's onboarding choices: memory, deleted drafts and state inference. Onboarding is complete only once `PUT` has succeeded, and every browser reads the choices from here |
 
 The request and response bodies of these calls are designed, and added to `contracts`, by the ticket that builds each endpoint.
 
@@ -541,8 +542,8 @@ Each module owns its tables in SQLite, and no module reads another's.
 | Module | Tables | Notes |
 | --- | --- | --- |
 | Engine | `decisions`, `explicit_settings`, `locks`, `excluded_sessions`, `layout_revisions` | Beliefs are not stored; they are recomputed |
-| Memory | `memory_items`, `projects`, `drafts`, `inferences`, `typing_profiles`, `guest_patterns` | Drafts expire after 30 days, states after 1 day, patterns after 30 |
-| App | `conversations`, `messages`, `message_specs`, `kinds`, `looks`, `widgets`, `schedules`, `workflows`, `files` | `files` holds metadata; bodies live on a local volume. Unattached message specs are discarded after 1 day |
+| Memory | `memory_items`, `projects`, `drafts`, `inferences`, `typing_profiles`, `guest_patterns`, `consent` | Drafts expire after 30 days, states after 1 day, patterns after 30. `consent` holds the person's three onboarding choices, which govern this module's features |
+| App | `conversations`, `messages`, `message_specs`, `kinds`, `looks`, `widgets`, `schedules`, `workflows`, `files` | `files` holds metadata; bodies live on a local volume. Unattached message specs are discarded after 1 day. A temporary chat's conversation and messages are marked temporary, never listed, deleted when the person leaves the chat, and any left older than 1 day are discarded |
 | Agent | `agent_sessions`, `quota_log`, `quota_settings` | Maps conversations to Hermes sessions with their instructions; logs tokens per turn; holds the person's quota limits |
 
 **Rules.**
