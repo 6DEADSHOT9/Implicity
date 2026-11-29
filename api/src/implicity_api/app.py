@@ -280,7 +280,10 @@ def create_app(
         conversation = create_conversation(
             get_conversation_store(), temporary=temporary
         )
-        get_agent().start_conversation(conversation.id)
+        if temporary:
+            get_agent().start_conversation(conversation.id, temporary=True)
+        else:
+            get_agent().start_conversation(conversation.id)
         return {"id": conversation.id, **conversation.data}
 
     @app.get("/api/conversations")
@@ -340,6 +343,7 @@ def create_app(
         from implicity_api.modules.app.chat import (
             conversation_exists,
             save_message,
+            temporary_history,
         )
 
         conversation_store = get_conversation_store()
@@ -375,7 +379,12 @@ def create_app(
             raise HTTPException(status_code=422, detail="A text message is required")
 
         try:
-            agent_parts, release = agent.admit(conversation_id, UserMessage(text))
+            agent_parts, release = agent.admit(
+                conversation_id,
+                UserMessage(
+                    text, history=temporary_history(conversation_store, conversation_id)
+                ),
+            )
         except Exception as error:
             if isinstance(error, (RuntimeError, ValueError)):
                 if str(error) == "Hermes API key is not configured":

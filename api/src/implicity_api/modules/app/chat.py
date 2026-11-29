@@ -47,6 +47,21 @@ def get_conversation(app_store, conversation_id: str) -> dict | None:
     }
 
 
+def temporary_history(app_store, conversation_id: str) -> tuple[tuple[str, str], ...]:
+    """A temporary chat's earlier turns, for the Agent to send with the next one.
+
+    Hermes keeps nothing for a temporary chat, so the turns travel with each request.
+    An ordinary chat has none to send: Hermes keeps its conversation.
+    """
+    conversation_id = str(UUID(conversation_id))
+    conversation = app_store.get(Conversation, conversation_id)
+    if conversation is None or not conversation.data.get("temporary"):
+        return ()
+    messages = app_store.filter_by(Message, conversation_id=conversation_id)
+    messages.sort(key=lambda row: (row.data["created_at"], row.id))
+    return tuple((row.data["role"], row.data["content"]) for row in messages)
+
+
 def conversation_exists(app_store, conversation_id: str) -> bool:
     return app_store.get(Conversation, str(UUID(conversation_id))) is not None
 

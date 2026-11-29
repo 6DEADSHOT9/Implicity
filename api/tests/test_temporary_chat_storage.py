@@ -380,10 +380,7 @@ def test_overlapping_leaves_never_lose_the_hermes_ids(stores):
             AgentSession(
                 id=conversation_id,
                 session_id=conversation_id,
-                data={
-                    "hermes_session_ids": [f"hermes-{conversation_id}"],
-                    "hermes_response_ids": [f"resp-{conversation_id}"],
-                },
+                data={"hermes_session_ids": [f"hermes-{conversation_id}"]},
                 instructions=None,
             )
         )
@@ -415,7 +412,74 @@ def test_overlapping_leaves_never_lose_the_hermes_ids(stores):
         assert agent_store.get(AgentSession, conversation_id) is None
         pending = agent_store.get(PendingDeletion, conversation_id)
         assert pending is not None
-        assert pending.data == {
-            "hermes_session_ids": [f"hermes-{conversation_id}"],
-            "hermes_response_ids": [f"resp-{conversation_id}"],
-        }
+        assert pending.data == {"hermes_session_ids": [f"hermes-{conversation_id}"]}
+
+
+def pending_row(bind, ids):
+    from implicity_api.models.agent import PendingDeletion
+
+    store = create_store("agent", bind)
+    conversation_id = "550e8400-e29b-41d4-a716-446655441000"
+    store.put(
+        PendingDeletion(
+            id=conversation_id,
+            session_id=None,
+            data={"hermes_session_ids": ids},
+        )
+    )
+    return store, conversation_id
+
+
+def add_session_id(store, conversation_id, new):
+    from implicity_api.models.agent import PendingDeletion
+
+    return store.update(
+        PendingDeletion,
+        conversation_id,
+        lambda row: setattr(
+            row, "data", {"hermes_session_ids": [*row.data["hermes_session_ids"], new]}
+        ),
+    )
+
+
+def test_a_pending_record_that_changed_since_it_was_read_is_not_deleted(stores):
+    from implicity_api.models.agent import PendingDeletion
+
+    bind, _, _ = stores
+    store, conversation_id = pending_row(bind, ["a"])
+    read = store.get(PendingDeletion, conversation_id).data
+    add_session_id(store, conversation_id, "b")
+    assert store.delete(PendingDeletion, conversation_id, expected=read) is None
+    assert store.get(PendingDeletion, conversation_id).data == {
+        "hermes_session_ids": ["a", "b"]
+    }
+    # Unchanged since it was read, it goes.
+    current = store.get(PendingDeletion, conversation_id).data
+    assert store.delete(PendingDeletion, conversation_id, expected=current) == current
+    assert store.get(PendingDeletion, conversation_id) is None
+
+
+def test_an_id_written_just_before_the_delete_statement_is_not_lost(tmp_path):
+    """SQLite takes no row lock, so the delete itself must check what it deletes."""
+    from implicity_api.models.agent import PendingDeletion
+    from sqlalchemy import event
+
+    bind, _, _ = make_stores(tmp_path / "race.db")
+    store, conversation_id = pending_row(bind, ["a"])
+    other = create_store("agent", create_engine(f"sqlite:///{tmp_path / 'race.db'}"))
+    fired = []
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def write_in_between(_connection, _cursor, text, *_rest):
+        if not fired and text.lstrip().upper().startswith(
+            "DELETE FROM PENDING_HERMES_DELETIONS"
+        ):
+            fired.append(True)
+            add_session_id(other, conversation_id, "b")
+
+    read = store.get(PendingDeletion, conversation_id).data
+    assert store.delete(PendingDeletion, conversation_id, expected=read) is None
+    assert fired
+    assert store.get(PendingDeletion, conversation_id).data == {
+        "hermes_session_ids": ["a", "b"]
+    }

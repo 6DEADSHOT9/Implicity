@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, String
+from sqlalchemy import JSON, Integer, String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -30,3 +30,7 @@ class PendingDeletion(OwnedRow, Base):
     """A conversation whose Hermes session and answers are still to be deleted."""
 
     __tablename__ = "pending_hermes_deletions"
+    # Every change bumps it, and a delete names the one it read: a write in between
+    # makes that delete match nothing, on every database.
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    __mapper_args__ = {"version_id_col": revision}

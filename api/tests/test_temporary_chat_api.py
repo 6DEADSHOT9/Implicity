@@ -261,3 +261,23 @@ def test_housekeeping_has_the_agent_retry_what_hermes_has_not_confirmed(tmp_path
     )
     asyncio.run(cleanup_temporary_chats(lambda: agent, bind))
     assert agent.retried == 1
+
+
+def test_a_temporary_chat_is_started_as_one_and_carries_its_earlier_turns(tmp_path):
+    agent = FakeAgent()
+    with make_client(tmp_path, agent) as client:
+        temporary = client.post("/api/conversations", json={"temporary": True}).json()
+        ordinary = client.post("/api/conversations").json()
+        assert agent.temporary == {temporary["id"]}
+        for conversation in (temporary, temporary, ordinary, ordinary):
+            assert send(client, conversation["id"]).status_code == 200
+        by_chat = {}
+        for conversation_id, message in agent.admitted:
+            by_chat.setdefault(conversation_id, []).append(message.history)
+        # Hermes keeps nothing for a temporary chat: each turn brings the earlier ones.
+        assert by_chat[temporary["id"]] == [
+            (),
+            (("user", "Hello"), ("assistant", "Hi")),
+        ]
+        # An ordinary chat is unchanged: Hermes keeps its conversation.
+        assert by_chat[ordinary["id"]] == [(), ()]

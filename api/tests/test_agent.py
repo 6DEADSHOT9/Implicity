@@ -1001,30 +1001,34 @@ def test_hermes_limit_without_windows_is_limited(quota_hermes, tmp_path):
 def hermes_sessions():
     """A Hermes that behaves like the pinned one where deleting a chat depends on it.
 
-    The answer is cached, and its session busy, before the first event is sent; a
-    session cannot be deleted (409) while its turn runs; and a client that leaves
-    mid-turn is followed by Hermes writing the answer again before it frees the session.
+    A request with `store: false` caches no answer; one without it does, before the
+    first event. A session cannot be deleted (409) while its turn runs, and a client
+    that leaves mid-turn is followed by Hermes writing what it cached again.
     """
     app = FastAPI()
     calls = []
     named = {}
-    state = SimpleNamespace(responses=set(), live=set(), running=set(), turns=0)
+    state = SimpleNamespace(
+        responses=set(), live=set(), running=set(), turns=0, payloads=[]
+    )
     modes = {"delete": "ok"}
-    gates = {name: threading.Event() for name in ("start", "created", "turn")}
-    waiting = {name: threading.Event() for name in ("created", "turn")}
+    gates = {name: threading.Event() for name in ("start", "created", "turn", "frame")}
+    waiting = {name: threading.Event() for name in ("created", "turn", "frame")}
 
     @app.post("/v1/responses")
     async def responses(request: Request):
         payload = await request.json()
-        calls.append(("POST", payload["conversation"], dict(request.headers)))
+        calls.append(("POST", payload.get("conversation"), dict(request.headers)))
+        state.payloads.append(payload)
         if payload["input"] == "hold-start":
             await asyncio.to_thread(gates["start"].wait, 5)
-        session_id = named.setdefault(
-            payload["conversation"], f"hermes-{len(named) + 1}"
-        )
         number = state.turns = state.turns + 1
+        key = payload.get("conversation") or f"turn-{number}"
+        session_id = named.setdefault(key, f"hermes-{len(named) + 1}")
         response_id = f"resp-{number}"
-        state.responses.add(response_id)
+        cached = payload.get("store", True)
+        if cached:
+            state.responses.add(response_id)
         state.live.add(session_id)
         state.running.add(session_id)
         events = [
@@ -1053,7 +1057,15 @@ def hermes_sessions():
                 if payload["input"] == "hold-created":
                     waiting["created"].set()
                     await asyncio.to_thread(gates["created"].wait, 5)
-                yield f"data: {json.dumps(events[0])}\n\n"
+                first = json.dumps(events[0])
+                if payload["input"] == "hold-frame":
+                    # The first event's data line is here; its blank line is not.
+                    yield f"data: {first}\n"
+                    waiting["frame"].set()
+                    await asyncio.to_thread(gates["frame"].wait, 5)
+                    yield "\n"
+                else:
+                    yield f"data: {first}\n\n"
                 if payload["input"] == "hold-turn":
                     waiting["turn"].set()
                     await asyncio.to_thread(gates["turn"].wait, 5)
@@ -1061,9 +1073,8 @@ def hermes_sessions():
                     yield f"data: {json.dumps(event)}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
-                # Settled, or the client left: the cache entry is written again, then
-                # the session is free.
-                state.responses.add(response_id)
+                if cached:
+                    state.responses.add(response_id)
                 state.running.discard(session_id)
 
         return StreamingResponse(
@@ -1078,8 +1089,6 @@ def hermes_sessions():
             return JSONResponse({"error": {"message": "boom"}}, status_code=500)
         if mode == "missing":
             return JSONResponse({"error": {"message": "gone"}}, status_code=404)
-        if mode == "answers_fail" and kind == "responses":
-            return JSONResponse({"error": {"message": "boom"}}, status_code=500)
         if mode == "active" and kind == "sessions":
             return JSONResponse({"error": {"message": "turn"}}, status_code=409)
         return None
@@ -1124,25 +1133,24 @@ def _engine(tmp_path, name="agent-delete.db"):
     return bind
 
 
-def _turns(agent, conversation_id, turns=1, text="Hi"):
+def _turns(agent, conversation_id, turns=1, text="Hi", history=()):
     for _turn in range(turns):
 
         async def collect():
-            return [
-                part async for part in agent.send(conversation_id, UserMessage(text))
-            ]
+            message = UserMessage(text, history=history)
+            return [part async for part in agent.send(conversation_id, message)]
 
         asyncio.run(collect())
 
 
-def _agent_with_turns(hermes, tmp_path, conversations=1, turns=1):
+def _agent_with_turns(hermes, tmp_path, conversations=1, turns=1, temporary=True):
     bind = _engine(tmp_path)
     store = create_store("agent", bind)
     agent = HermesAgent(store, hermes.url, "test-key")
     ids = []
     for index in range(conversations):
         conversation_id = f"550e8400-e29b-41d4-a716-44665544010{index}"
-        agent.start_conversation(conversation_id)
+        agent.start_conversation(conversation_id, temporary=temporary)
         _turns(agent, conversation_id, turns)
         ids.append(conversation_id)
     return agent, store, ids
@@ -1157,24 +1165,60 @@ def _pending(store, conversation_id):
     return None if row is None else row.data
 
 
-def test_deleting_a_conversation_deletes_its_hermes_session_and_its_row(
+def _wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert predicate()
+
+
+def _sessions(store, conversation_id):
+    row = store.get(AgentSession, conversation_id) or store.get(
+        PendingDeletion, conversation_id
+    )
+    return row.data.get("hermes_session_ids", []) if row else []
+
+
+def test_a_temporary_turn_asks_hermes_to_cache_nothing_and_carries_its_own_history(
+    hermes_sessions, tmp_path
+):
+    bind = _engine(tmp_path)
+    agent = HermesAgent(create_store("agent", bind), hermes_sessions.url, "test-key")
+    temporary = "550e8400-e29b-41d4-a716-446655440101"
+    ordinary = "550e8400-e29b-41d4-a716-446655440102"
+    agent.start_conversation(temporary, temporary=True)
+    agent.start_conversation(ordinary)
+    _turns(agent, temporary, history=(("user", "Earlier"), ("assistant", "Reply")))
+    _turns(agent, ordinary)
+    first, second = hermes_sessions.state.payloads
+    # Nothing is stored, so there is no pointer or answer to delete later.
+    assert first["store"] is False and "conversation" not in first
+    assert first["conversation_history"] == [
+        {"role": "user", "content": "Earlier"},
+        {"role": "assistant", "content": "Reply"},
+    ]
+    assert first["truncation"] == "auto"
+    # An ordinary chat is unchanged: Hermes keeps its conversation.
+    assert second["store"] is True and second["conversation"]
+    assert "conversation_history" not in second
+    assert hermes_sessions.state.responses == {"resp-2"}
+
+
+def test_deleting_a_conversation_deletes_its_hermes_sessions_and_its_row(
     hermes_sessions, tmp_path
 ):
     agent, store, [conversation_id] = _agent_with_turns(
         hermes_sessions, tmp_path, turns=2
     )
     assert agent.delete_conversation(conversation_id) is True
-    # The session first (a running turn answers 409), then both stored answers.
-    assert _deletes(hermes_sessions.calls) == [
-        "sessions/hermes-1",
-        "responses/resp-1",
-        "responses/resp-2",
-    ]
+    # Each turn made a session of its own.
+    assert _deletes(hermes_sessions.calls) == ["sessions/hermes-1", "sessions/hermes-2"]
     assert all(
         call[2]["authorization"] == "Bearer test-key"
         for call in hermes_sessions.calls
         if call[0] == "DELETE"
     )
+    assert hermes_sessions.state.live == set()
     assert store.get(AgentSession, conversation_id) is None
     assert _pending(store, conversation_id) is None
 
@@ -1182,46 +1226,42 @@ def test_deleting_a_conversation_deletes_its_hermes_session_and_its_row(
 def test_an_ordinary_conversation_keeps_its_session_when_another_is_deleted(
     hermes_sessions, tmp_path
 ):
-    agent, store, [gone, kept] = _agent_with_turns(
-        hermes_sessions, tmp_path, conversations=2
-    )
+    bind = _engine(tmp_path)
+    store = create_store("agent", bind)
+    agent = HermesAgent(store, hermes_sessions.url, "test-key")
+    gone = "550e8400-e29b-41d4-a716-446655440101"
+    kept = "550e8400-e29b-41d4-a716-446655440102"
+    agent.start_conversation(gone, temporary=True)
+    agent.start_conversation(kept)
+    _turns(agent, gone)
+    _turns(agent, kept)
     agent.delete_conversation(gone)
     agent.retry_pending_deletions()
     assert store.get(AgentSession, gone) is None
     assert store.get(AgentSession, kept) is not None
-    assert not [d for d in _deletes(hermes_sessions.calls) if "hermes-2" in d]
-    assert "responses/resp-2" not in _deletes(hermes_sessions.calls)
+    assert hermes_sessions.state.live == {"hermes-2"}
+    assert hermes_sessions.state.responses == {"resp-2"}
+    assert "sessions/hermes-2" not in _deletes(hermes_sessions.calls)
 
 
 @pytest.mark.parametrize("mode", ["fail", "active"])
 def test_a_failed_hermes_delete_is_retried_until_hermes_confirms(
     hermes_sessions, tmp_path, mode
 ):
-    agent, store, [conversation_id, kept] = _agent_with_turns(
-        hermes_sessions, tmp_path, conversations=2
-    )
+    agent, store, [conversation_id] = _agent_with_turns(hermes_sessions, tmp_path)
     hermes_sessions.modes["delete"] = mode
     assert agent.delete_conversation(conversation_id) is False
-    # An answer may still be written while the session is busy: none is deleted yet.
-    assert _deletes(hermes_sessions.calls) == ["sessions/hermes-1"]
-    # The mapping is gone; what is needed to finish is kept, and only that.
     assert store.get(AgentSession, conversation_id) is None
-    assert _pending(store, conversation_id) == {
-        "hermes_session_ids": ["hermes-1"],
-        "hermes_response_ids": ["resp-1"],
-    }
+    assert _pending(store, conversation_id) == {"hermes_session_ids": ["hermes-1"]}
     # Still failing: it stays pending, and a retry does not lose it.
     assert agent.retry_pending_deletions() == 0
     assert _pending(store, conversation_id) is not None
     hermes_sessions.modes["delete"] = "ok"
     hermes_sessions.calls.clear()
     assert agent.retry_pending_deletions() == 1
-    assert _deletes(hermes_sessions.calls) == [
-        "sessions/hermes-1",
-        "responses/resp-1",
-    ]
+    assert _deletes(hermes_sessions.calls) == ["sessions/hermes-1"]
+    assert hermes_sessions.state.live == set()
     assert _pending(store, conversation_id) is None
-    assert store.get(AgentSession, kept) is not None
     assert agent.retry_pending_deletions() == 0
 
 
@@ -1252,7 +1292,7 @@ def test_deleting_a_conversation_that_never_reached_hermes_asks_it_nothing(
     store = create_store("agent", _engine(tmp_path))
     agent = HermesAgent(store, hermes_sessions.url, "test-key")
     conversation_id = "550e8400-e29b-41d4-a716-446655440300"
-    agent.start_conversation(conversation_id)
+    agent.start_conversation(conversation_id, temporary=True)
     assert agent.delete_conversation(conversation_id) is True
     assert store.get(AgentSession, conversation_id) is None
     assert _pending(store, conversation_id) is None
@@ -1261,50 +1301,16 @@ def test_deleting_a_conversation_that_never_reached_hermes_asks_it_nothing(
     assert agent.delete_conversation(conversation_id) is True
 
 
-def test_the_pending_record_stays_until_both_deletes_are_confirmed(
-    hermes_sessions, tmp_path
-):
-    agent, store, [conversation_id] = _agent_with_turns(hermes_sessions, tmp_path)
-    hermes_sessions.modes["delete"] = "answers_fail"
-    assert agent.delete_conversation(conversation_id) is False
-    # The session is gone but the answer is not: nothing is forgotten.
-    assert hermes_sessions.state.live == set()
-    assert hermes_sessions.state.responses == {"resp-1"}
-    assert _pending(store, conversation_id) == {
-        "hermes_session_ids": ["hermes-1"],
-        "hermes_response_ids": ["resp-1"],
-    }
-    hermes_sessions.modes["delete"] = "ok"
-    assert agent.retry_pending_deletions() == 1
-    assert hermes_sessions.state.responses == set()
-    assert _pending(store, conversation_id) is None
-
-
-def _wait_for(predicate, timeout=5):
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert predicate()
-
-
-def _ids(store, conversation_id):
-    row = store.get(AgentSession, conversation_id) or store.get(
-        PendingDeletion, conversation_id
-    )
-    if row is None:
-        return [], []
-    return (
-        row.data.get("hermes_session_ids", []),
-        row.data.get("hermes_response_ids", []),
-    )
-
-
 def _leave_during_a_turn(hermes, tmp_path, held_at):
     """An ordinary chat with a finished turn, and a temporary one Hermes is holding."""
-    agent, store, [control] = _agent_with_turns(hermes, tmp_path)
-    agent._settle_seconds = 0
+    bind = _engine(tmp_path)
+    store = create_store("agent", bind)
+    agent = HermesAgent(store, hermes.url, "test-key")
+    control = "550e8400-e29b-41d4-a716-446655440100"
+    agent.start_conversation(control)
+    _turns(agent, control)
     conversation_id = "550e8400-e29b-41d4-a716-446655440400"
-    agent.start_conversation(conversation_id)
+    agent.start_conversation(conversation_id, temporary=True)
     turn = threading.Thread(
         target=_turns, args=(agent, conversation_id, 1, f"hold-{held_at}")
     )
@@ -1313,63 +1319,38 @@ def _leave_during_a_turn(hermes, tmp_path, held_at):
         _wait_for(lambda: len(hermes.calls) == 2)
     else:
         _wait_for(hermes.waiting[held_at].is_set)
-        if held_at == "turn":
-            # Past the first event: the ids are already known.
-            _wait_for(lambda: _ids(store, conversation_id)[1])
     return agent, store, control, conversation_id, turn
 
 
-@pytest.mark.parametrize("held_at", ["start", "created", "turn"])
-def test_leaving_during_a_turn_clears_its_session_and_answer_once_it_settles(
+@pytest.mark.parametrize("held_at", ["start", "created", "frame", "turn"])
+def test_leaving_during_a_turn_leaves_nothing_in_hermes_once_it_is_deleted(
     hermes_sessions, tmp_path, held_at
 ):
+    # Before Hermes answers at all, before its first event (which here never comes
+    # in time), part-way through that event's frame, and after it.
     hermes = hermes_sessions
     agent, store, control, conversation_id, turn = _leave_during_a_turn(
         hermes, tmp_path, held_at
     )
     hermes.calls.clear()
-    # Before the first event, between it and the answer, or after the answer started.
     assert agent.delete_conversation(conversation_id) is False
-    # Nothing is deleted from Hermes while the turn may still write its answer.
+    # The session may still be written by its running turn: none is deleted yet.
     assert _deletes(hermes.calls) == []
-    if held_at == "created":
-        threading.Timer(0.2, hermes.gates["created"].set).start()
     if held_at == "start":
         hermes.gates["start"].set()
     turn.join(timeout=10)
     assert not turn.is_alive()
-    # The answer and session the turn made are known, and no row came back.
+    # The session is known whatever the turn reached, and no row came back.
     assert store.get(AgentSession, conversation_id) is None
-    assert _ids(store, conversation_id) == (["hermes-2"], ["resp-2"])
+    assert _sessions(store, conversation_id) == ["hermes-2"]
     assert agent.retry_pending_deletions() == 1
-    # Both Hermes records are gone, the ordinary chat's are not, the record is cleared.
+    # Both Hermes records are gone (no answer was ever cached), the ordinary chat's
+    # session and answer are not, and the record is cleared.
     assert hermes.state.responses == {"resp-1"}
     assert hermes.state.live == {"hermes-1"}
     assert hermes.state.running == set()
     assert _pending(store, conversation_id) is None
     assert store.get(AgentSession, control) is not None
-
-
-def test_nothing_is_deleted_from_hermes_before_the_turn_has_settled(
-    hermes_sessions, tmp_path
-):
-    hermes = hermes_sessions
-    agent, store, control, conversation_id, turn = _leave_during_a_turn(
-        hermes, tmp_path, "turn"
-    )
-    now = [1000.0]
-    agent._clock = lambda: now[0]
-    agent._settle_seconds = 60
-    hermes.calls.clear()
-    agent.delete_conversation(conversation_id)
-    turn.join(timeout=10)
-    # The stream has ended, but Hermes may still be writing its last snapshot.
-    assert agent.retry_pending_deletions() == 0
-    assert _deletes(hermes.calls) == []
-    assert hermes.state.responses == {"resp-1", "resp-2"}
-    now[0] += 61
-    assert agent.retry_pending_deletions() == 1
-    assert hermes.state.responses == {"resp-1"}
 
 
 def test_an_id_write_updates_existing_rows_only(tmp_path):
@@ -1387,9 +1368,8 @@ def test_a_leave_between_the_agents_id_read_and_write_leaves_no_row(
 ):
     store = create_store("agent", _engine(tmp_path))
     agent = HermesAgent(store, hermes_sessions.url, "test-key")
-    agent._settle_seconds = 0
     conversation_id = "550e8400-e29b-41d4-a716-446655440500"
-    agent.start_conversation(conversation_id)
+    agent.start_conversation(conversation_id, temporary=True)
     update = type(store).update
     once = []
 
@@ -1402,9 +1382,10 @@ def test_a_leave_between_the_agents_id_read_and_write_leaves_no_row(
     monkeypatch.setattr(type(store), "update", leave_first)
     _turns(agent, conversation_id)
     assert store.get(AgentSession, conversation_id) is None
-    assert agent.retry_pending_deletions() >= 0
+    assert agent.retry_pending_deletions() == 1
     assert store.get(AgentSession, conversation_id) is None
     assert _pending(store, conversation_id) is None
+    assert hermes_sessions.state.live == set()
 
 
 @pytest.mark.parametrize(
@@ -1417,18 +1398,12 @@ def test_a_stop_while_moving_to_the_pending_record_loses_no_id(tmp_path, stateme
     store = create_store("agent", bind)
     agent = HermesAgent(store, "http://127.0.0.1:9", "test-key")
     conversation_id = "550e8400-e29b-41d4-a716-446655440800"
-    agent.start_conversation(conversation_id)
+    agent.start_conversation(conversation_id, temporary=True)
     store.update(
         AgentSession,
         conversation_id,
         lambda row: setattr(
-            row,
-            "data",
-            {
-                **row.data,
-                "hermes_session_ids": ["hermes-9"],
-                "hermes_response_ids": ["resp-9"],
-            },
+            row, "data", {**row.data, "hermes_session_ids": ["hermes-9"]}
         ),
     )
     stop = [True]
@@ -1441,17 +1416,83 @@ def test_a_stop_while_moving_to_the_pending_record_loses_no_id(tmp_path, stateme
     with pytest.raises(Exception, match="the process stops here"):
         agent.delete_conversation(conversation_id)
     stop[0] = False
-    # Whichever step it stopped at, the ids are still in exactly one place.
-    assert _ids(store, conversation_id) == (["hermes-9"], ["resp-9"])
+    # Whichever step it stopped at, the id is still in exactly one place.
+    assert _sessions(store, conversation_id) == ["hermes-9"]
     assert _pending(store, conversation_id) is None
     # A restart carries on from there.
     restarted = HermesAgent(store, "http://127.0.0.1:9", "test-key")
     assert restarted.delete_conversation(conversation_id) is False
     assert store.get(AgentSession, conversation_id) is None
+    assert _pending(store, conversation_id) == {"hermes_session_ids": ["hermes-9"]}
+
+
+def test_a_write_failure_that_is_not_a_race_is_not_a_successful_leave(
+    hermes_sessions, tmp_path
+):
+    bind = _engine(tmp_path)
+    store = create_store("agent", bind)
+    agent = HermesAgent(store, hermes_sessions.url, "test-key")
+    conversation_id = "550e8400-e29b-41d4-a716-446655440900"
+    agent.start_conversation(conversation_id, temporary=True)
+    _turns(agent, conversation_id)
+    with bind.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_pending BEFORE INSERT ON pending_hermes_deletions "
+            "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+        )
+    # A constraint failure on the pending write is a failed handoff, never a lost race.
+    with pytest.raises(Exception, match="rejected"):
+        agent.delete_conversation(conversation_id)
+    assert store.get(AgentSession, conversation_id) is not None
+    assert _pending(store, conversation_id) is None
+    assert hermes_sessions.calls[-1][0] == "POST"
+    with bind.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER reject_pending")
+    # After the failure goes, a leave still clears Hermes.
+    assert agent.delete_conversation(conversation_id) is True
+    assert hermes_sessions.state.live == set()
+    assert store.get(AgentSession, conversation_id) is None
+
+
+def test_an_id_written_between_the_check_and_the_delete_stays_queued(
+    hermes_sessions, tmp_path, monkeypatch
+):
+    agent, store, [conversation_id] = _agent_with_turns(hermes_sessions, tmp_path)
+    hermes_sessions.modes["delete"] = "fail"
+    assert agent.delete_conversation(conversation_id) is False
+    hermes_sessions.modes["delete"] = "ok"
+    delete = type(store).delete
+    once = []
+
+    def add_an_id_first(self, model, row_id, expected=None):
+        if model is PendingDeletion and not once:
+            once.append(True)
+            self.update(
+                PendingDeletion,
+                row_id,
+                lambda row: setattr(
+                    row,
+                    "data",
+                    {
+                        "hermes_session_ids": [
+                            *row.data["hermes_session_ids"],
+                            "hermes-late",
+                        ]
+                    },
+                ),
+            )
+        return delete(self, model, row_id, expected)
+
+    monkeypatch.setattr(type(store), "delete", add_an_id_first)
+    assert agent.retry_pending_deletions() == 0
+    # The id that arrived after the check was not thrown away with the record.
     assert _pending(store, conversation_id) == {
-        "hermes_session_ids": ["hermes-9"],
-        "hermes_response_ids": ["resp-9"],
+        "hermes_session_ids": ["hermes-1", "hermes-late"]
     }
+    hermes_sessions.state.live.add("hermes-late")
+    assert agent.retry_pending_deletions() == 1
+    assert hermes_sessions.state.live == set()
+    assert _pending(store, conversation_id) is None
 
 
 def test_the_agents_retry_entry_point_checks_its_own_table(tmp_path):
@@ -1468,7 +1509,7 @@ def test_the_agents_retry_entry_point_checks_its_own_table(tmp_path):
         PendingDeletion(
             id="550e8400-e29b-41d4-a716-446655440600",
             session_id=None,
-            data={"hermes_session_ids": [], "hermes_response_ids": []},
+            data={"hermes_session_ids": []},
         )
     )
     assert has_pending_deletions(bind) is True
@@ -1500,7 +1541,7 @@ def _temporary_with_a_turn(hermes, tmp_path, name="handoff.db"):
     agent = HermesAgent(create_store("agent", bind), hermes.url, "test-key")
     created = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
     conversation = create_conversation(app_store, created, True)
-    agent.start_conversation(conversation.id)
+    agent.start_conversation(conversation.id, temporary=True)
     _turns(agent, conversation.id)
     return bind, app_store, agent, conversation.id, created
 
@@ -1566,10 +1607,7 @@ def test_a_hermes_failure_keeps_the_app_delete_and_the_daily_cleanup_finishes_it
         app_store, created + timedelta(days=3), lambda: agent
     )
     assert agent.retry_pending_deletions() == 1
-    assert _deletes(hermes_sessions.calls) == [
-        "sessions/hermes-1",
-        "responses/resp-1",
-    ]
+    assert _deletes(hermes_sessions.calls) == ["sessions/hermes-1"]
     assert _pending(agent_store, conversation_id) is None
 
 

@@ -88,22 +88,24 @@ from your browser (ADR 0030). Implicity's tool server (`/mcp`) is reachable only
 internal network, never through a published port; Hermes calls it there without the passcode.
 
 A temporary chat is deleted when you leave it, and a daily cleanup removes any left older than a
-day. The app first hands the chat to the Agent, which deletes the chat's Hermes session and stored
-answers too. Hermes v0.23.4 has two delete calls for this (`DELETE /api/sessions/{id}` and `DELETE
-/v1/responses/{id}`) and cannot look the ids up by conversation, so the Agent keeps the ids it sees
-during each turn. Hermes's own clean-up does not help: its session auto-prune is off by default, and
-turning it on would also prune your ordinary chats, so the app does not rely on it. Instead the
-Agent keeps a record of every Hermes delete that is not yet confirmed, and retries it at startup
-and once a day while the app runs, until Hermes confirms or says the session is gone. Hermes is
-asked to delete the session first, and only then the stored answers: while a turn is running Hermes
-refuses (409) and may still write the answer again, so nothing is deleted until the turn that was
-cut off has settled (about a minute after it ends). A leave during a turn, even before Hermes has
-said which session and answer it made, is recorded the same way, and its ids are deleted once they
-are known. Your ordinary chats are never touched. What this guarantees: while the app runs and
+day. The app first hands the chat to the Agent, which deletes the chat's Hermes sessions too.
+Hermes v0.23.4 lets a request skip its answer storage (`store: false` on the Responses API), and a
+temporary chat always does, so Hermes caches no answer for it and keeps no pointer to it; the only
+thing it holds is one session per turn. Because Hermes then keeps no conversation to continue, the
+app sends a temporary chat's earlier turns with each new message (text only: tool results from an
+earlier turn are not in context). Sessions are deleted with `DELETE /api/sessions/{id}`, and Hermes
+cannot look them up by chat, so the Agent keeps the ids it reads from each response. Hermes's own
+clean-up does not help (its session auto-prune is off by default, and turning it on would also
+prune your ordinary chats), so the app does not rely on it. Instead the Agent keeps a record of
+every session delete not yet confirmed, and retries it at startup and once a day while the app
+runs, until Hermes confirms or says the session is gone. While a turn is running Hermes refuses to
+delete its session (409), so a chat left during a turn is deleted at the first retry after that turn
+has ended. Your ordinary chats are never touched. What this guarantees: while the app runs and
 Hermes is reachable, a chat left with no turn running is deleted from Hermes at once, and one left
-during a turn at the first retry after that turn has settled, which is the next start or the next
-daily cleanup, so up to a day later. Nothing is promised while Hermes is unreachable, and the bytes
-are only gone from Hermes's database file when Hermes reuses its free space. Backups never contain a temporary chat or its Agent mapping.
+during a turn at the next start or the next daily cleanup, so up to a day later. Nothing is promised
+while Hermes is unreachable, and the bytes are only gone from Hermes's database file when Hermes
+reuses its free space. How a cut-off turn behaves is checked against a stand-in built from
+Hermes's source, not against a real model turn. Backups never contain a temporary chat or its Agent mapping.
 
 PostHog serves plain HTTP only on a loopback-bound port; its secure redirect and
 secure cookies are disabled for this local-only endpoint. The capture proxy routes

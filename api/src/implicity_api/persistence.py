@@ -252,12 +252,12 @@ class ModuleStore:
                 ).scalar_one_or_none()
         try:
             with self._session() as session, session.begin():
-                row = session.execute(
-                    select(model).where(model.id == row_id).with_for_update()
-                ).scalar_one_or_none()
+                row = session.get(model, row_id, with_for_update=True)
                 if row is None or row.data != expected:
                     return None
                 data = row.data
+                # The statement names the revision it read, so a change that landed
+                # after this read (SQLite takes no row lock) makes it match nothing.
                 session.delete(row)
                 session.flush()
                 return data
@@ -274,13 +274,14 @@ class ModuleStore:
         """
         _check_model(source, self.__owner)
         _check_model(target, self.__owner)
-        for _attempt in range(3):
+        for attempt in range(3):
             try:
                 with self._session() as session, session.begin():
                     moved = session.execute(
                         select(source).where(source.id == row_id).with_for_update()
                     ).scalar_one_or_none()
                     if moved is None:
+                        # Another handoff took it: its commit moved and removed it.
                         return False
                     existing = session.execute(
                         select(target).where(target.id == row_id).with_for_update()
@@ -294,8 +295,11 @@ class ModuleStore:
                     session.flush()
                 return True
             except (StaleDataError, IntegrityError):
-                # A concurrent move won (SQLite takes no row locks): look again.
-                continue
+                # A competing handoff may have committed between our reads and writes
+                # (SQLite takes no row locks): look again. If the source is still there
+                # afterwards the failure was real, and the last attempt reports it.
+                if attempt == 2:
+                    raise
         return False
 
     def temporary_conversation_ids(

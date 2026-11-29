@@ -21,9 +21,13 @@ class FakeAgent:
     def __init__(self):
         self.started = []
         self.deleted = []
+        self.temporary = set()
+        self.admitted = []
 
-    def start_conversation(self, conversation_id):
+    def start_conversation(self, conversation_id, temporary=False):
         self.started.append(conversation_id)
+        if temporary:
+            self.temporary.add(conversation_id)
 
     def delete_conversation(self, conversation_id):
         self.deleted.append(conversation_id)
@@ -44,6 +48,7 @@ class FakeAgent:
         return parts()
 
     def admit(self, conversation_id, message):
+        self.__dict__.setdefault("admitted", []).append((conversation_id, message))
         return self.send(conversation_id, message), lambda: None
 
     def cancel(self, _conversation_id):
@@ -859,32 +864,43 @@ def test_send_disconnect_persists_partial_answer_and_render_spec(tmp_path):
     agent = DisconnectAgent()
     app = create_app(chat_agent=agent, app_store_override=app_store)
     conversation = create_conversation(app_store)
-    body = json.dumps({
-        "id": conversation.id,
-        "session_id": SESSION_ID,
-        "messages": [{"role": "user", "parts": [{"type": "text", "text": "Hello"}]}],
-    }).encode()
+    body = json.dumps(
+        {
+            "id": conversation.id,
+            "session_id": SESSION_ID,
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Hello"}]}
+            ],
+        }
+    ).encode()
 
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
 
     async def send(message):
-        if (
-            message["type"] == "http.response.body"
-            and b'"delta":"Partial"' in message.get("body", b"")
-        ):
+        if message[
+            "type"
+        ] == "http.response.body" and b'"delta":"Partial"' in message.get("body", b""):
             raise OSError("client disconnected")
 
     async def check():
         try:
             await app(
                 {
-                    "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-                    "http_version": "1.1", "method": "POST", "scheme": "http",
-                    "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/chat",
+                    "raw_path": b"/api/chat",
+                    "query_string": b"",
                     "headers": [(b"content-type", b"application/json")],
-                    "server": ("test", 80), "client": ("127.0.0.1", 1234),
-                }, receive, send
+                    "server": ("test", 80),
+                    "client": ("127.0.0.1", 1234),
+                },
+                receive,
+                send,
             )
         except ClientDisconnect:
             pass
@@ -948,11 +964,15 @@ def test_blocked_asgi_23_send_disconnect_closes_and_persists_before_next_turn(tm
     agent = BlockedSendAgent()
     app = create_app(chat_agent=agent, app_store_override=app_store)
     conversation = create_conversation(app_store)
-    body = json.dumps({
-        "id": conversation.id,
-        "session_id": SESSION_ID,
-        "messages": [{"role": "user", "parts": [{"type": "text", "text": "Hello"}]}],
-    }).encode()
+    body = json.dumps(
+        {
+            "id": conversation.id,
+            "session_id": SESSION_ID,
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Hello"}]}
+            ],
+        }
+    ).encode()
     send_blocked = anyio.Event()
     request_sent = False
 
@@ -965,22 +985,29 @@ def test_blocked_asgi_23_send_disconnect_closes_and_persists_before_next_turn(tm
         return {"type": "http.disconnect"}
 
     async def send(message):
-        if (
-            message["type"] == "http.response.body"
-            and b'"delta":"Partial"' in message.get("body", b"")
-        ):
+        if message[
+            "type"
+        ] == "http.response.body" and b'"delta":"Partial"' in message.get("body", b""):
             send_blocked.set()
             await anyio.sleep_forever()
 
     async def check():
         await app(
             {
-                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
-                "http_version": "1.1", "method": "POST", "scheme": "http",
-                "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/chat",
+                "raw_path": b"/api/chat",
+                "query_string": b"",
                 "headers": [(b"content-type", b"application/json")],
-                "server": ("test", 80), "client": ("127.0.0.1", 1234),
-            }, receive, send
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 1234),
+            },
+            receive,
+            send,
         )
 
     anyio.run(check)
@@ -998,9 +1025,13 @@ def test_blocked_asgi_23_send_disconnect_closes_and_persists_before_next_turn(tm
     with TestClient(app) as client:
         response = client.post(
             "/api/chat",
-            json={"id": conversation.id, "session_id": SESSION_ID, "messages": [
-                {"role": "user", "parts": [{"type": "text", "text": "Again"}]}
-            ]},
+            json={
+                "id": conversation.id,
+                "session_id": SESSION_ID,
+                "messages": [
+                    {"role": "user", "parts": [{"type": "text", "text": "Again"}]}
+                ],
+            },
         )
     assert "Complete" in response.text
     assert agent.cancelled_calls == [1]
@@ -1050,19 +1081,22 @@ def test_asgi_24_error_send_disconnect_does_not_duplicate_partial_reply(tmp_path
     agent = ErrorThenCompleteAgent()
     app = create_app(chat_agent=agent, app_store_override=app_store)
     conversation = create_conversation(app_store)
-    body = json.dumps({
-        "id": conversation.id,
-        "session_id": SESSION_ID,
-        "messages": [{"role": "user", "parts": [{"type": "text", "text": "Hello"}]}],
-    }).encode()
+    body = json.dumps(
+        {
+            "id": conversation.id,
+            "session_id": SESSION_ID,
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Hello"}]}
+            ],
+        }
+    ).encode()
 
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
 
     async def send(message):
-        if (
-            message["type"] == "http.response.body"
-            and b'"type":"error"' in message.get("body", b"")
+        if message["type"] == "http.response.body" and b'"type":"error"' in message.get(
+            "body", b""
         ):
             raise OSError("client disconnected during error")
 
@@ -1070,12 +1104,20 @@ def test_asgi_24_error_send_disconnect_does_not_duplicate_partial_reply(tmp_path
         try:
             await app(
                 {
-                    "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-                    "http_version": "1.1", "method": "POST", "scheme": "http",
-                    "path": "/api/chat", "raw_path": b"/api/chat", "query_string": b"",
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/chat",
+                    "raw_path": b"/api/chat",
+                    "query_string": b"",
                     "headers": [(b"content-type", b"application/json")],
-                    "server": ("test", 80), "client": ("127.0.0.1", 1234),
-                }, receive, send
+                    "server": ("test", 80),
+                    "client": ("127.0.0.1", 1234),
+                },
+                receive,
+                send,
             )
         except ClientDisconnect:
             pass
@@ -1094,9 +1136,13 @@ def test_asgi_24_error_send_disconnect_does_not_duplicate_partial_reply(tmp_path
     with TestClient(app) as client:
         response = client.post(
             "/api/chat",
-            json={"id": conversation.id, "session_id": SESSION_ID, "messages": [
-                {"role": "user", "parts": [{"type": "text", "text": "Again"}]}
-            ]},
+            json={
+                "id": conversation.id,
+                "session_id": SESSION_ID,
+                "messages": [
+                    {"role": "user", "parts": [{"type": "text", "text": "Again"}]}
+                ],
+            },
         )
     assert "Complete" in response.text
     assert agent.cancelled_calls == []

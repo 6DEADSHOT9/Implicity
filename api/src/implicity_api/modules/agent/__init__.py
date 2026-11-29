@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -35,10 +35,6 @@ SKILLS = frozenset(
     }
 )
 _SETTINGS_ID = "default"
-# A cut-off turn may still be written by Hermes for a while: nothing of it is deleted
-# until then, and the first event is waited for, since it names the cached answer.
-SETTLE_SECONDS = 60
-RESPONSE_ID_WAIT_SECONDS = 1
 TurnType = Literal["chat", "background"]
 
 
@@ -54,6 +50,8 @@ class PromptContext:
 @dataclass(frozen=True, slots=True)
 class UserMessage:
     text: str
+    # A temporary chat's earlier turns as (role, text): Hermes keeps none of them.
+    history: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,8 +205,6 @@ class HermesAgent:
         )
         self._active: dict[str, asyncio.Event] = {}
         self._active_lock = threading.Lock()
-        self._clock = time.time
-        self._settle_seconds = SETTLE_SECONDS
         self._quota_lock = threading.Lock()
         self._quota_last_fetch: float | None = None
         self._quota_checked_at: datetime | None = None
@@ -219,7 +215,10 @@ class HermesAgent:
         self._quota_unknown = True
 
     def start_conversation(
-        self, conversation_id: str, context: PromptContext = PromptContext()
+        self,
+        conversation_id: str,
+        context: PromptContext = PromptContext(),
+        temporary: bool = False,
     ) -> None:
         if not isinstance(context, PromptContext):
             raise TypeError("context must be PromptContext")
@@ -230,7 +229,10 @@ class HermesAgent:
                 AgentSession(
                     id=conversation_id,
                     session_id=conversation_id,
-                    data={"hermes_session_id": str(uuid.uuid4())},
+                    data={
+                        "hermes_session_id": str(uuid.uuid4()),
+                        **({"temporary": True} if temporary else {}),
+                    },
                     instructions=asdict(context),
                 )
             )
@@ -239,32 +241,27 @@ class HermesAgent:
             self._store.put(session)
 
     def delete_conversation(self, conversation_id: str) -> bool:
-        """Take over deleting a conversation's Hermes session and stored answers.
+        """Take over deleting a temporary conversation's Hermes sessions.
 
-        In one transaction the Hermes ids move into a pending record and the mapping
-        goes, so a stop at any point, or two leaves at once, loses no id. True when
-        Hermes confirmed both deletes; False keeps the record, and
-        `retry_pending_deletions` goes on until it does. Never raises for a Hermes
-        failure.
+        A temporary turn asks Hermes to store no answer, so its sessions are all
+        Hermes holds. In one transaction their ids move into a pending record and the
+        mapping goes, so a stop at any point, or two leaves at once, loses no id.
+        True when Hermes confirmed every delete; False keeps the record, and
+        `retry_pending_deletions` goes on until it does. A storage failure raises,
+        so a leave is never reported done with the mapping still in place; a Hermes
+        failure never does.
         """
         conversation_id = str(uuid.UUID(conversation_id))
         self.cancel(conversation_id)
-        with self._active_lock:
-            running = conversation_id in self._active
 
         def merge(mapped: dict, pending: dict | None) -> dict:
-            data = dict(pending or {})
-            for key in ("hermes_session_ids", "hermes_response_ids"):
-                known = data.get(key, [])
-                data[key] = [
-                    *known,
-                    *(i for i in mapped.get(key, []) if i not in known),
-                ]
-            if running:
-                data["not_before"] = self._clock() + self._settle_seconds
-            return data
+            known = (pending or {}).get("hermes_session_ids", [])
+            ids = [i for i in mapped.get("hermes_session_ids", []) if i not in known]
+            return {"hermes_session_ids": [*known, *ids]}
 
         self._store.move(AgentSession, PendingDeletion, conversation_id, merge)
+        if self._store.get(AgentSession, conversation_id) is not None:
+            raise RuntimeError("The conversation's Hermes ids could not be queued")
         return self._clear_pending(conversation_id)
 
     def retry_pending_deletions(self) -> int:
@@ -277,26 +274,17 @@ class HermesAgent:
         pending = self._store.get(PendingDeletion, conversation_id)
         if pending is None:
             return True
-        data = pending.data
         with self._active_lock:
             running = conversation_id in self._active
-        # A turn that was cut off may still write its answer, and tell us its ids.
-        if running or self._clock() < data.get("not_before", 0):
+        sessions = pending.data.get("hermes_session_ids", [])
+        # A turn still running may be told its session's id, and Hermes refuses (409)
+        # to delete a session while its turn runs: keep the record until it has ended.
+        if running or (sessions and not self._api_key):
             return False
-        sessions = data.get("hermes_session_ids", [])
-        responses = data.get("hermes_response_ids", [])
-        if (sessions or responses) and not self._api_key:
-            return False
-        # The session first: while its turn runs Hermes answers 409, and an answer
-        # deleted before then can be written again. Only when every delete is
-        # confirmed does the record go; ids are never dropped one by one.
-        paths = [f"/api/sessions/{quote(item, safe='')}" for item in sessions] + [
-            f"/v1/responses/{quote(item, safe='')}" for item in responses
-        ]
-        for path in paths:
+        for session_id in sessions:
             try:
                 response = httpx.delete(
-                    f"{self._base_url}{path}",
+                    f"{self._base_url}/api/sessions/{quote(session_id, safe='')}",
                     headers={"Authorization": f"Bearer {self._api_key}"},
                     timeout=10,
                 )
@@ -305,42 +293,23 @@ class HermesAgent:
             # Already gone counts as deleted; a running turn (409) or an error does not.
             if response.status_code != 404 and not response.is_success:
                 return False
-        # Only the record that was read goes: ids added meanwhile wait for the next try.
-        self._store.delete(PendingDeletion, conversation_id, expected=data)
+        # Only the record that was read goes: an id added since waits for the next try.
+        self._store.delete(PendingDeletion, conversation_id, expected=pending.data)
         return self._store.get(PendingDeletion, conversation_id) is None
 
-    def _add_ids(
-        self,
-        model: type,
-        conversation_id: str,
-        session_ids: list[str],
-        response_ids: list[str],
-    ) -> bool:
-        """Add Hermes ids to an existing row; never creates one."""
+    def _remember_session(self, conversation_id: str, session_id: str | None) -> None:
+        """Keep a temporary turn's session id, on its row if there is one, else on the
+        pending record of a chat that was left meanwhile. Nothing is ever created."""
+        if not session_id:
+            return
 
         def add(row: Any) -> None:
-            data = dict(row.data)
-            for key, ids in (
-                ("hermes_session_ids", session_ids),
-                ("hermes_response_ids", response_ids),
-            ):
-                known = data.get(key, [])
-                data[key] = [*known, *(i for i in dict.fromkeys(ids) if i not in known)]
-            row.data = data
+            known = row.data.get("hermes_session_ids", [])
+            if session_id not in known:
+                row.data = {**row.data, "hermes_session_ids": [*known, session_id]}
 
-        return self._store.update(model, conversation_id, add)
-
-    def _remember_hermes_ids(
-        self, conversation_id: str, session_id: str | None, response_id: str | None
-    ) -> None:
-        """Keep what a later delete needs, on the row if there is one, else on the
-        pending record of a chat that was left meanwhile. Nothing is ever created."""
-        sessions = [session_id] if session_id else []
-        responses = [response_id] if response_id else []
-        if not (sessions or responses):
-            return
         for model in (AgentSession, PendingDeletion):
-            if self._add_ids(model, conversation_id, sessions, responses):
+            if self._store.update(model, conversation_id, add):
                 return
 
     def cancel(self, conversation_id: str) -> None:
@@ -563,13 +532,18 @@ class HermesAgent:
         cancelled: asyncio.Event,
     ) -> AsyncIterator[dict[str, Any]]:
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        payload = {
-            "model": "hermes-agent",
-            "conversation": session.data["hermes_session_id"],
-            "input": message.text,
-            "stream": True,
-            "store": True,
-        }
+        temporary = bool(session.data.get("temporary"))
+        payload = {"model": "hermes-agent", "input": message.text, "stream": True}
+        if temporary:
+            # Hermes stores no answer and no pointer for it, so there is nothing of it
+            # to find or delete later but its session; the earlier turns come with it.
+            payload.update(store=False, truncation="auto")
+            if message.history:
+                payload["conversation_history"] = [
+                    {"role": role, "content": text} for role, text in message.history
+                ]
+        else:
+            payload.update(conversation=session.data["hermes_session_id"], store=True)
         if session.instructions:
             payload["instructions"] = json.dumps(
                 session.instructions, separators=(",", ":")
@@ -580,39 +554,23 @@ class HermesAgent:
         tool_calls: dict[str, str] = {}
         ended: set[tuple[str, str]] = set()
         terminal_seen = False
-        created_seen = False
         read_task = None
-        lines = None
         cancel_task = asyncio.create_task(cancelled.wait())
-
-        @asynccontextmanager
-        async def name_the_answer():
-            # Leaving before Hermes's first event: it names the answer Hermes has
-            # already cached, so it is waited for (briefly) before the stream closes.
-            try:
-                yield
-            finally:
-                if not created_seen and lines is not None and read_task is not None:
-                    await self._learn_response_id(conversation_id, read_task, lines)
 
         try:
             async with httpx.AsyncClient(timeout=None) as client:
-                async with (
-                    client.stream(
-                        "POST",
-                        f"{self._base_url}/v1/responses",
-                        headers=headers,
-                        json=payload,
-                    ) as response,
-                    name_the_answer(),
-                ):
+                async with client.stream(
+                    "POST",
+                    f"{self._base_url}/v1/responses",
+                    headers=headers,
+                    json=payload,
+                ) as response:
                     response.raise_for_status()
-                    # Known at once, so a leave during the turn still finds the session.
-                    self._remember_hermes_ids(
-                        conversation_id,
-                        response.headers.get("x-hermes-session-id"),
-                        None,
-                    )
+                    if temporary:
+                        # Known at once, for a leave during the turn.
+                        self._remember_session(
+                            conversation_id, response.headers.get("x-hermes-session-id")
+                        )
                     lines = response.aiter_lines().__aiter__()
                     data_lines = []
                     read_task = asyncio.create_task(anext(lines))
@@ -622,6 +580,9 @@ class HermesAgent:
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         if cancel_task in done:
+                            read_task.cancel()
+                            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                                await read_task
                             for part in _close_open_parts(
                                 text_ids, reasoning_ids, ended
                             ):
@@ -654,12 +615,6 @@ class HermesAgent:
                         item_id = str(item.get("id") or event.get("item_id") or "")
                         parts = []
                         if event_type == "response.created":
-                            created_seen = True
-                            self._remember_hermes_ids(
-                                conversation_id,
-                                response.headers.get("x-hermes-session-id"),
-                                str(event["response"]["id"]),
-                            )
                             parts.append(
                                 {"type": "start", "messageId": event["response"]["id"]}
                             )
@@ -848,50 +803,6 @@ class HermesAgent:
                 *(task for task in (read_task,) if task is not None),
                 return_exceptions=True,
             )
-            # A chat left during this turn waits for Hermes to finish with it.
-            self._store.update(
-                PendingDeletion,
-                conversation_id,
-                lambda row: setattr(
-                    row,
-                    "data",
-                    {**row.data, "not_before": self._clock() + self._settle_seconds},
-                ),
-            )
-
-    async def _learn_response_id(
-        self, conversation_id: str, read_task: asyncio.Task, lines: Any
-    ) -> None:
-        """Read on until Hermes's first event, for at most a second (it comes first)."""
-        deadline = time.monotonic() + RESPONSE_ID_WAIT_SECONDS
-        data: list[str] = []
-        try:
-            while (left := deadline - time.monotonic()) > 0:
-                line = await asyncio.wait_for(read_task, left)
-                read_task = asyncio.create_task(anext(lines))
-                if line.startswith("data:"):
-                    data.append(line[5:].lstrip())
-                    continue
-                if line or not data:
-                    continue
-                event = json.loads("\n".join(data))
-                data.clear()
-                if isinstance(event, dict) and event.get("type") == "response.created":
-                    self._remember_hermes_ids(
-                        conversation_id, None, str(event["response"]["id"])
-                    )
-                    return
-        except (
-            asyncio.TimeoutError,
-            StopAsyncIteration,
-            httpx.HTTPError,
-            json.JSONDecodeError,
-            KeyError,
-            TypeError,
-        ):
-            return
-        finally:
-            read_task.cancel()
 
 
 async def stream_sse(
