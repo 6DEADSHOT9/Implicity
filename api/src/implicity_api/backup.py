@@ -47,12 +47,13 @@ def _scrub(snapshot: Path) -> None:
     engine = create_engine(f"sqlite:///{snapshot}")
     try:
         tables = set(inspect(engine).get_table_names())
+        removed = []
         if {"conversations", "messages", "message_specs"} <= tables:
             removed = delete_temporary_conversations(engine)
-            # The Agent's mapping of those chats goes with them.
-            discard_agent_records(engine, removed)
-        # Chats waiting for the Agent are already deleted: the list is left out.
-        discard_handoffs(engine)
+        # Chats waiting for the Agent are already deleted: the list is left out, and the
+        # Agent's mapping of those chats goes too, as for the chats removed above.
+        waiting = discard_handoffs(engine)
+        discard_agent_records(engine, [*removed, *waiting])
     finally:
         engine.dispose()
     with closing(sqlite3.connect(snapshot)) as copy:

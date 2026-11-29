@@ -111,12 +111,19 @@ backups until the backups expire. While a turn is running Hermes refuses to dele
 (409), so a chat left during a turn is deleted at the first retry after that turn has ended. Your
 ordinary chats are never touched.
 
-What this guarantees, for the sessions the Agent has recorded: while the app runs and Hermes is
-reachable, a chat left with no turn running is deleted from Hermes at once, and one left during a
-turn at the next start or the next daily cleanup, so up to a day later. A chat left while a turn is
-being started is covered too when the app stays up: Hermes starts the turn before it sends the
-response headers that name its session, and the Agent waits up to five seconds for them even when
-the browser has gone.
+When each thing happens. The app deletes its own copy of a temporary chat at once when you leave
+it (a chat left open is removed by the daily cleanup once it is a day old), whether or not the Agent
+and Hermes are working. The handoff to the Agent is attempted at that moment, and again at every
+startup and in every daily cleanup for as long as the Agent has not accepted it. Once the Agent has
+accepted a chat, each of its recorded Hermes sessions is deleted at that moment if no turn is
+running, and otherwise at every startup and daily cleanup, again and again, until Hermes confirms
+the delete or says the session is gone. A running turn, an unreachable Hermes or one that keeps
+answering with an error (HTTP 500, say) only delays this: the record stays and the next attempt
+tries again. There is no fixed deadline, and nothing is promised for the time Hermes cannot be
+reached. A chat left while a turn is being started is covered too when the app stays up: Hermes
+starts the turn before it sends the response headers that name its session, and the Agent waits up
+to five seconds for them even when the browser has gone. All of this is for the sessions the Agent
+has recorded.
 
 Four rare causes can still leave a temporary turn's session in Hermes with no record of it, and
 the app cannot find it again, because Hermes's Responses API accepts no session id from the client

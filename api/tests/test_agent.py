@@ -1960,6 +1960,61 @@ def test_a_hermes_failure_keeps_the_app_delete_and_the_daily_cleanup_finishes_it
     assert _pending(agent_store, conversation_id) is None
 
 
+def test_a_backup_holds_no_mapping_for_a_chat_waiting_for_the_agent(
+    hermes_sessions, tmp_path
+):
+    import sqlite3
+    from contextlib import closing
+
+    from implicity_api.backup import backup_database
+
+    bind, app_store, agent, waiting, created = _temporary_with_a_turn(
+        hermes_sessions, tmp_path, "live.db"
+    )
+    ordinary = create_conversation(app_store, created, False).id
+    agent.start_conversation(ordinary)
+    _turns(agent, ordinary)
+    # A second temporary chat whose Hermes delete failed: an ids-only pending record.
+    other = create_conversation(app_store, created, True).id
+    agent.start_conversation(other, temporary=True)
+    _turns(agent, other)
+    hermes_sessions.modes["delete"] = "fail"
+    assert _leave_with(agent, app_store, other) is True
+    assert _pending(create_store("agent", bind), other) is not None
+    # Now the Agent's own storage refuses: the first chat is deleted by the App and
+    # waits for the handoff, with its mapping (and Hermes id) still in agent_sessions.
+    with bind.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_pending BEFORE INSERT ON pending_hermes_deletions "
+            "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+        )
+    assert _leave_with(agent, app_store, waiting) is True
+    live = create_store("agent", bind)
+    assert live.get(AgentSession, waiting) is not None
+    hermes_sessions.calls.clear()
+
+    snapshot = backup_database(tmp_path / "live.db", tmp_path / "backups")
+    with closing(sqlite3.connect(snapshot)) as copy:
+        mapped = {row[0] for row in copy.execute("SELECT id FROM agent_sessions")}
+        pending = {
+            row[0] for row in copy.execute("SELECT id FROM pending_hermes_deletions")
+        }
+        handoffs = list(copy.execute("SELECT id FROM pending_agent_handoffs"))
+        raw = snapshot.read_bytes()
+    # The chat waiting for the handoff leaves no mapping, nor its Hermes id's bytes.
+    assert mapped == {ordinary}
+    assert b"hermes-1" not in raw
+    # The ids-only pending record is allowed to stay, and the handoff list is left out.
+    assert pending == {other}
+    assert handoffs == []
+    # Both live records are kept, and Hermes was not asked anything.
+    assert live.get(AgentSession, waiting) is not None
+    with bind.connect() as connection:
+        kept = connection.exec_driver_sql("SELECT id FROM pending_agent_handoffs").all()
+    assert [row[0] for row in kept] == [waiting]
+    assert hermes_sessions.calls == []
+
+
 def test_a_backup_taken_while_a_temporary_chat_is_open_holds_no_agent_mapping(
     hermes_sessions, tmp_path
 ):

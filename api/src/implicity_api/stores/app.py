@@ -200,11 +200,20 @@ def retry_agent_handoffs(get_agent: Callable | None, bind: Engine = engine) -> i
     return len(accepted)
 
 
-def discard_handoffs(bind: Engine) -> None:
-    """Empty the list in a copy of the database: a backup holds none of it."""
-    if inspect(bind).has_table(_handoffs.name):
-        with bind.begin() as connection:
-            connection.execute(delete(_handoffs))
+def discard_handoffs(bind: Engine) -> list[str]:
+    """Empty the list in a copy of the database: a backup holds none of it.
+
+    Returns the chats that were waiting, so the backup can have the Agent drop their
+    mappings too: the Agent may not have accepted them, and its row is not an ids-only
+    record.
+    """
+    if not inspect(bind).has_table(_handoffs.name):
+        return []
+    with bind.begin() as connection:
+        return [
+            row.id
+            for row in connection.execute(delete(_handoffs).returning(_handoffs.c.id))
+        ]
 
 
 def create_app_store():
