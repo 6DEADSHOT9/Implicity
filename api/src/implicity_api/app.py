@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import traceback
 import uuid
 from contextlib import asynccontextmanager
@@ -220,13 +221,19 @@ def create_app(
     conversation_store = app_store_override
     consent_store = consent_store_override
 
-    def get_agent():
-        nonlocal agent
-        if agent is None:
-            from implicity_api.modules.agent import HermesAgent
+    agent_lock = threading.Lock()
 
-            agent = HermesAgent()
-        return agent
+    def get_agent():
+        # One Agent for the whole app: a leave can only see the turns registered on the
+        # Agent it uses, so two first requests must not each build one. The cleanup
+        # runs on threads, hence a thread lock.
+        nonlocal agent
+        with agent_lock:
+            if agent is None:
+                from implicity_api.modules.agent import HermesAgent
+
+                agent = HermesAgent()
+            return agent
 
     def get_conversation_store():
         nonlocal conversation_store

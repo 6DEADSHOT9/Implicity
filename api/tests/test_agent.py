@@ -1572,6 +1572,72 @@ def test_a_send_racing_a_leave_cannot_start_a_turn_whose_session_is_lost(
     assert _pending(agent_store, conversation.id) is None
 
 
+def test_overlapping_first_requests_share_one_agent_and_lose_no_session(
+    hermes_sessions, tmp_path, monkeypatch
+):
+    """The app builds its Agent on first use. With two, a leave could not see a turn
+    registered on the other, and the turn's session would be lost."""
+    from datetime import datetime, timezone
+
+    hermes = hermes_sessions
+    bind = _engine(tmp_path)
+    agent_store = create_store("agent", bind)
+    app_store = create_store("app", bind)
+    conversation = create_conversation(app_store, datetime.now(timezone.utc), True)
+    HermesAgent(agent_store, hermes.url, "test-key").start_conversation(
+        conversation.id, temporary=True
+    )
+    built, constructing, finish_building = [], threading.Event(), threading.Event()
+
+    class SlowToBuild(HermesAgent):
+        def __init__(self):
+            super().__init__(agent_store, hermes.url, "test-key")
+            built.append(self)
+            if len(built) == 1:
+                # The first request is part-way through building its Agent.
+                constructing.set()
+                assert finish_building.wait(10)
+
+    monkeypatch.setattr(agent_module, "HermesAgent", SlowToBuild)
+    app = create_app(app_store_override=app_store)
+    chat = {
+        "id": conversation.id,
+        "session_id": "550e8400-e29b-41d4-a716-446655440099",
+        "messages": [
+            {"role": "user", "parts": [{"type": "text", "text": "hold-start"}]}
+        ],
+    }
+    results = {}
+    first = threading.Thread(
+        target=lambda: results.update(quota=_asgi(app, "GET", "/api/quota"))
+    )
+    sender = threading.Thread(
+        target=lambda: results.update(sent=_asgi(app, "POST", "/api/chat", chat))
+    )
+    first.start()
+    assert constructing.wait(10)
+    sender.start()
+    # With two Agents the send is already with Hermes; with one it waits for the first.
+    deadline = time.monotonic() + 0.5
+    while not hermes.calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    finish_building.set()
+    first.join(timeout=15)
+    _wait_for(lambda: len(hermes.calls) == 1)
+    # The turn is with Hermes, its headers held, when the chat is left.
+    left = _asgi(app, "DELETE", f"/api/conversations/{conversation.id}")
+    assert left[0] == 204
+    hermes.gates["start"].set()
+    sender.join(timeout=15)
+    assert len(built) == 1
+    _wait_for(lambda: not any(agent._active for agent in built))
+    for agent in built:
+        agent.retry_pending_deletions()
+    assert hermes.state.live == set()
+    assert agent_store.get(AgentSession, conversation.id) is None
+    assert _pending(agent_store, conversation.id) is None
+
+
 def test_the_wait_for_hermes_headers_is_bounded(hermes_sessions, tmp_path, monkeypatch):
     hermes = hermes_sessions
     monkeypatch.setattr(agent_module, "HEADERS_WAIT_SECONDS", 0.3)
