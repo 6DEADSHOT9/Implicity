@@ -134,4 +134,8 @@ Every ticket is built the same way, so work from different sessions fits togethe
 
 **Machine.** 16 GB of RAM is the minimum and 32 GB is comfortable. The setup command checks this first and stops with a clear message.
 
+**What "one command" means.** The setup command is the one command. On a first run it stops twice for one-time steps only a person can take: creating the PostHog project key, and signing Hermes in to the Codex subscription. Each stop says exactly what to do, and running the setup command again continues. The first check passes when a repeat run brings every service up healthy and changes nothing.
+
+**Acceptance credentials.** Reading behaviour events back needs a PostHog key with query access. On a reused stack, each acceptance run creates a scoped, short-lived key through the event source and deletes it before it exits, on success or failure, so the stack ends with exactly the keys it started with.
+
 **Carried over from the old repository.** Nothing by default. A piece may be copied when a ticket calls for it and it passes the same review as new code.
