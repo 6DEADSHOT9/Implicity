@@ -287,19 +287,22 @@ def _container_ids() -> tuple[str, ...]:
     return tuple(sorted(result.stdout.splitlines()))
 
 
-def _codex_auth_status() -> str:
+def hermes_model() -> dict:
+    """The model Hermes is set to use, from this repository's Hermes configuration.
+
+    Implicity's code never names a provider: the choice lives in this file, which setup
+    applies to Hermes and acceptance checks Hermes against.
+    """
+    return json.loads((ROOT / "deploy" / "hermes" / "model.json").read_text())
+
+
+def hermes_sign_in_command(provider: str) -> str:
+    return f"docker compose exec hermes hermes auth add {provider} --type oauth"
+
+
+def _auth_status(provider: str) -> str:
     result = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "hermes",
-            "hermes",
-            "auth",
-            "status",
-            "openai-codex",
-        ],
+        [*HERMES, "exec", "-T", "hermes", "hermes", "auth", "status", provider],
         check=False,
         text=True,
         capture_output=True,
@@ -307,16 +310,18 @@ def _codex_auth_status() -> str:
     if result.returncode:
         return "unknown"
     status = result.stdout + result.stderr
-    if hermes_codex_signed_in(status):
+    if hermes_signed_in(status, provider):
         return "signed-in"
-    if re.search(r"(?im)^openai-codex:\s*logged out\b", status):
+    if re.search(rf"(?im)^{re.escape(provider)}:\s*logged out\b", status):
         return "logged-out"
     return "unknown"
 
 
-def hermes_codex_signed_in(status: str) -> bool:
+def hermes_signed_in(status: str, provider: str) -> bool:
     return bool(
-        re.search(r"(?im)^openai-codex:\s*(?:authenticated|logged in)\b", status)
+        re.search(
+            rf"(?im)^{re.escape(provider)}:\s*(?:authenticated|logged in)\b", status
+        )
     )
 
 
@@ -340,25 +345,87 @@ MCP_URL = "http://api-development:8000/mcp"
 HERMES = ["docker", "compose", "--profile", "development"]
 
 
-def _register_tool_server() -> None:
-    """Point Hermes at Implicity's tool server, or the model never sees `render`."""
-    listing = _run(
-        [*HERMES, "exec", "-T", "hermes", "hermes", "mcp", "list"], capture=True
-    ).stdout
-    if re.search(r"(?m)^\s*implicity\s", listing):
-        print("Hermes tools: already registered (skipped)")
-        return
-    # `hermes mcp add` asks two questions: whether the server needs authentication
-    # (no: it is reachable only on the stack's network) and whether to enable all tools.
-    _run(
-        [*HERMES, "exec", "-T", "hermes", "hermes", "mcp", "add", "implicity"]
-        + ["--url", MCP_URL],
-        capture=True,
-        input="n\nY\n",
+def _hermes(*args: str) -> str:
+    return _run([*HERMES, "exec", "-T", "hermes", "hermes", *args], capture=True).stdout
+
+
+def _hermes_value(key: str):
+    """A Hermes configuration value as JSON, or None when it is not set."""
+    try:
+        return json.loads(_hermes("config", "get", key, "--json"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        return None
+
+
+def _hermes_config_is_newer_than_gateway() -> bool:
+    """A change saved but never loaded, say by a setup that was interrupted."""
+    return (
+        subprocess.run(
+            [*HERMES, "exec", "-T", "hermes", "sh", "-c"]
+            + ["test /opt/data/config.yaml -nt /proc/1"],
+            check=False,
+        ).returncode
+        == 0
     )
-    # Hermes reads its tool servers when it starts.
-    _run([*HERMES, "restart", "hermes"])
-    print("Hermes tools: registered")
+
+
+def _configure_hermes() -> str:
+    """Make Hermes use the configured model and Implicity's tool server, and prove it.
+
+    Returns the provider. Idempotent: it changes what differs, restarts Hermes only when
+    a change has not been loaded yet, and leaves other settings and connections alone.
+    """
+    wanted = hermes_model()
+    changed = False
+    current = _hermes_value("model") or {}
+    for key, value in {
+        "provider": wanted["provider"],
+        "default": wanted.get("default"),
+        "base_url": None,
+    }.items():
+        if current.get(key) != value:
+            if value is None:
+                _hermes("config", "unset", f"model.{key}")
+            else:
+                _hermes("config", "set", f"model.{key}", value)
+            changed = True
+    entry = _hermes_value("mcp_servers.implicity") or {}
+    for key, value in {"url": MCP_URL, "enabled": "true"}.items():
+        if entry.get(key) != (value == "true" if key == "enabled" else value):
+            _hermes("config", "set", f"mcp_servers.implicity.{key}", value)
+            changed = True
+    if changed or _hermes_config_is_newer_than_gateway():
+        try:
+            _run([*HERMES, "restart", "hermes"])
+            _run([*HERMES, "up", "-d", "--no-deps", "--wait", "hermes"])
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                "Hermes did not come back healthy after its configuration changed"
+            ) from error
+    model = _hermes_value("model") or {}
+    if model.get("provider") != wanted["provider"] or model.get("base_url"):
+        raise RuntimeError(f"Hermes is not set to use {wanted['provider']}: {model}")
+    listing = _hermes("mcp", "list")
+    row = re.search(
+        r"(?m)^\s*implicity\s+\S+\s+(?P<tools>\S+)\s+\S*\s*(?P<state>enabled|disabled)\b",
+        listing,
+    )
+    if not row or row["state"] != "enabled" or row["tools"] != "all":
+        raise RuntimeError(
+            "Hermes has Implicity's tool server disabled or with some tools off: run "
+            "`hermes mcp configure implicity` in its container, then run setup again"
+        )
+    try:
+        tested = _hermes("mcp", "test", "implicity")
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"Hermes cannot reach Implicity's tool server at {MCP_URL}"
+        ) from error
+    missing = [tool for tool in ("catalogue", "render") if tool not in tested]
+    if missing:
+        raise RuntimeError(f"Hermes did not discover the tool(s): {', '.join(missing)}")
+    print(f"Hermes: set to {wanted['provider']}; tools catalogue and render discovered")
+    return wanted["provider"]
 
 
 def _setup() -> int:
@@ -415,6 +482,8 @@ def _setup() -> int:
         return error.returncode or 1
     print("Alembic: at head")
 
+    provider = _configure_hermes()
+
     event_store_status = event_source.configure_event_store(
         values,
         ROOT / "contracts" / "features",
@@ -422,25 +491,29 @@ def _setup() -> int:
         refresh_capture=_refresh_capture,
     )
     if event_store_status:
+        # One machine-readable line per stopping point, for the acceptance run.
+        if event_store_status == 2:
+            print("setup-status: event-store-key-needed")
         return event_store_status
 
-    _register_tool_server()
-    auth_status = _codex_auth_status()
+    auth_status = _auth_status(provider)
     if auth_status == "logged-out":
         print(
-            "Hermes Codex sign-in is required. Inside the Hermes container run "
-            "`hermes auth add openai-codex`, finish sign-in, then "
+            f"Hermes sign-in to {provider} is required. Run "
+            f"`{hermes_sign_in_command(provider)}`, finish sign-in, then "
             "run `make setup` again."
         )
+        print("setup-status: sign-in-needed")
         return 2
     if auth_status != "signed-in":
         print(
-            "Hermes Codex sign-in check failed; run "
-            "`hermes auth status openai-codex` inside the Hermes container and retry.",
+            "Hermes sign-in check failed; run "
+            f"`hermes auth status {provider}` inside the Hermes container and retry.",
             file=sys.stderr,
         )
         return 1
-    print("Hermes Codex sign-in: present")
+    print(f"Hermes sign-in to {provider}: present")
+    print("setup-status: complete")
     return 0
 
 

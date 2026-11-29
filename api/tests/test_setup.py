@@ -14,6 +14,13 @@ from implicity_api import setup
 from implicity_api.modules.event_source.posthog import PostHog, register_features
 
 
+@pytest.fixture(autouse=True)
+def hermes_already_configured(request, monkeypatch):
+    """Most tests are about other steps; the Hermes step has its own tests below."""
+    if "fake_hermes" not in request.fixturenames:
+        monkeypatch.setattr(setup, "_configure_hermes", lambda: "openai-codex")
+
+
 def test_memory_requires_at_least_16_gib():
     assert setup.memory_sufficient(16 * 1024**3)
     assert not setup.memory_sufficient(16 * 1024**3 - 1)
@@ -333,12 +340,13 @@ def test_unreadable_posthog_error_body_is_handled_by_setup(
 
 
 def test_hermes_requires_positive_status_and_recognizes_logged_out():
-    assert setup.hermes_codex_signed_in("openai-codex: authenticated")
-    assert not setup.hermes_codex_signed_in(
-        "openai-codex: logged out (No Codex credentials stored.)"
+    provider = "openai-codex"
+    assert setup.hermes_signed_in("openai-codex: authenticated", provider)
+    assert not setup.hermes_signed_in(
+        "openai-codex: logged out (No Codex credentials stored.)", provider
     )
-    assert not setup.hermes_codex_signed_in("")
-    assert not setup.hermes_codex_signed_in("unrelated provider is authenticated")
+    assert not setup.hermes_signed_in("", provider)
+    assert not setup.hermes_signed_in("other: authenticated", provider)
 
 
 def test_browser_gate_requires_tty_and_honors_all_ci_values(monkeypatch):
@@ -393,6 +401,7 @@ def test_setup_entry_migrates_before_manual_stop_and_prints_exact_instructions(
         "Save the key as POSTHOG_PERSONAL_API_KEY in .env, then run make setup again."
         in out
     )
+    assert out.rstrip().endswith("setup-status: event-store-key-needed")
 
 
 def test_setup_reports_alembic_diagnostic_and_stops(tmp_path, monkeypatch, capsys):
@@ -661,11 +670,13 @@ def test_setup_entry_drives_http_and_docker_boundaries_and_is_idempotent(
         assert setup.main() == 0
         unchanged_output = capsys.readouterr().out
         assert "Compose: already healthy (no changes)" in unchanged_output
+        assert unchanged_output.rstrip().endswith("setup-status: complete")
         auth["output"] = "openai-codex: logged out (No Codex credentials stored.)"
         assert setup.main() == 2
         logged_out = capsys.readouterr().out
         assert "hermes auth add openai-codex" in logged_out
         assert "No Codex credentials stored" not in logged_out
+        assert logged_out.rstrip().endswith("setup-status: sign-in-needed")
         auth["output"] = "unrecognized status: SECRET_MUST_NOT_LEAK"
         assert setup.main() == 1
         unknown_status = capsys.readouterr()
@@ -761,6 +772,8 @@ def test_memory_preflight_runs_before_the_workspace_is_installed():
         "sys.modules['implicity_contracts'] = None;"
         "sys.modules['implicity_engine'] = None;"
         "sys.modules['sqlalchemy'] = None;"
+        "import implicity_api.machine as machine;"
+        "machine.total_memory = lambda: 16 * 1024**3;"
         "sys.argv = ['setup.py', '--check-memory'];"
         "runpy.run_path('scripts/setup.py', run_name='__main__')"
     )
@@ -779,34 +792,155 @@ def test_memory_preflight_runs_before_the_workspace_is_installed():
     assert "Memory: OK" in result.stdout
 
 
-def _tool_registration(monkeypatch, listing):
-    calls = []
+class FakeHermes:
+    """The Hermes CLI and the Compose commands setup runs, as a state machine."""
 
-    def run(args, **kwargs):
-        calls.append((args, kwargs))
-        output = listing if args[-2:] == ["mcp", "list"] else ""
-        return subprocess.CompletedProcess(args, 0, output, "")
+    URL = "http://api-development:8000/mcp"
 
-    monkeypatch.setattr(setup.subprocess, "run", run)
-    return calls
+    def __init__(self):
+        self.config = {
+            "model": {
+                "default": "anthropic/claude-opus-4.6",
+                "provider": "auto",
+                "base_url": "https://openrouter.ai/api/v1",
+            },
+            "mcp_servers": {"other": {"url": "http://elsewhere/mcp", "enabled": True}},
+        }
+        self.loaded = json.dumps(self.config)  # what the running gateway read
+        self.tools = ["catalogue", "render"]
+        self.restarts = 0
+        self.fail_restart = False
+        self.listing_tools = "all"
+
+    def _get(self, key):
+        node = self.config
+        for part in key.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+        return node
+
+    def __call__(self, args, **kwargs):
+        args = list(args)
+        out = ""
+        if args[-2:] == ["restart", "hermes"]:
+            if self.fail_restart:
+                raise subprocess.CalledProcessError(1, args)
+            self.restarts += 1
+            self.loaded = json.dumps(self.config)
+        elif "sh" in args:
+            return subprocess.CompletedProcess(
+                args, 0 if self.loaded != json.dumps(self.config) else 1, "", ""
+            )
+        elif "exec" in args and args[args.index("exec") + 3] == "hermes":
+            out = self._hermes(args[args.index("exec") + 4 :], args)
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    def _hermes(self, command, args):
+        if command[:2] == ["config", "get"]:
+            value = self._get(command[2])
+            if value is None:
+                raise subprocess.CalledProcessError(1, args)
+            return json.dumps(value)
+        if command[:2] in (["config", "set"], ["config", "unset"]):
+            *parents, leaf = command[2].split(".")
+            node = self.config
+            for part in parents:
+                node = node.setdefault(part, {})
+            if command[1] == "unset":
+                node.pop(leaf, None)
+            else:
+                node[leaf] = {"true": True}.get(command[3], command[3])
+            return ""
+        if command[:2] == ["mcp", "list"]:
+            entry = self._get("mcp_servers.implicity")
+            if not entry:
+                return "  No MCP servers configured.\n"
+            state = "enabled" if entry.get("enabled") else "disabled"
+            return (
+                "  other   http://elsewhere/mcp   all   ✓ enabled\n"
+                f"  implicity   http://api-development:80...   {self.listing_tools}"
+                f"   ✓ {state}\n"
+            )
+        if command[:2] == ["mcp", "test"]:
+            entry = self._get("mcp_servers.implicity") or {}
+            if entry.get("url") != self.URL:
+                raise subprocess.CalledProcessError(1, args)
+            return "✓ Tools discovered\n" + "".join(f"  {t}  x\n" for t in self.tools)
+        raise AssertionError(command)
 
 
-def test_setup_registers_the_tool_server_with_hermes_once(monkeypatch, capsys):
-    calls = _tool_registration(monkeypatch, "  No MCP servers configured.\n")
-    setup._register_tool_server()
-    added = [(a, k) for a, k in calls if a[-5:-2] == ["mcp", "add", "implicity"]]
-    assert len(added) == 1
-    args, kwargs = added[0]
-    assert args[-2:] == ["--url", "http://api-development:8000/mcp"]
-    assert kwargs["input"] == "n\nY\n"
-    assert any(a[-2:] == ["restart", "hermes"] for a, _ in calls)
-    assert "Hermes tools: registered" in capsys.readouterr().out
+@pytest.fixture
+def fake_hermes(monkeypatch):
+    fake = FakeHermes()
+    monkeypatch.setattr(setup.subprocess, "run", fake)
+    monkeypatch.setattr(setup, "ROOT", Path(__file__).resolve().parents[2])
+    return fake
 
 
-def test_setup_leaves_a_registered_tool_server_alone(monkeypatch, capsys):
-    listing = "  implicity        http://api-development:80...   all   ✓ enabled\n"
-    calls = _tool_registration(monkeypatch, listing)
-    setup._register_tool_server()
-    assert not any("add" in a for a, _ in calls)
-    assert not any("restart" in a for a, _ in calls)
-    assert "Hermes tools: already registered (skipped)" in capsys.readouterr().out
+def test_a_fresh_hermes_is_set_to_the_configured_provider_and_tool_server(
+    fake_hermes, capsys
+):
+    assert setup._configure_hermes() == "openai-codex"
+    model = fake_hermes.config["model"]
+    assert model == {"provider": "openai-codex"}
+    assert fake_hermes.config["mcp_servers"]["implicity"] == {
+        "url": FakeHermes.URL,
+        "enabled": True,
+    }
+    assert "other" in fake_hermes.config["mcp_servers"]
+    assert fake_hermes.restarts == 1
+    assert "catalogue and render discovered" in capsys.readouterr().out
+
+
+def test_a_second_setup_changes_and_restarts_nothing(fake_hermes):
+    setup._configure_hermes()
+    before = json.dumps(fake_hermes.config)
+    setup._configure_hermes()
+    assert json.dumps(fake_hermes.config) == before and fake_hermes.restarts == 1
+
+
+def test_a_disabled_or_wrong_entry_is_corrected_and_loaded(fake_hermes):
+    fake_hermes.config["mcp_servers"]["implicity"] = {
+        "url": "http://api-development:8000/wrong",
+        "enabled": False,
+    }
+    setup._configure_hermes()
+    entry = fake_hermes.config["mcp_servers"]["implicity"]
+    assert entry == {"url": FakeHermes.URL, "enabled": True}
+    assert fake_hermes.restarts == 1
+
+
+def test_an_interrupted_setup_still_loads_what_it_saved(fake_hermes):
+    # Everything was saved, then setup stopped before Hermes restarted.
+    setup._configure_hermes()
+    fake_hermes.config["model"]["provider"] = "openai-codex"
+    fake_hermes.loaded = "the gateway still runs the old configuration"
+    setup._configure_hermes()
+    assert fake_hermes.restarts == 2
+
+
+def test_a_hermes_that_cannot_restart_stays_red(fake_hermes):
+    fake_hermes.fail_restart = True
+    with pytest.raises(RuntimeError, match="did not come back healthy"):
+        setup._configure_hermes()
+
+
+def test_a_missing_render_tool_stays_red(fake_hermes):
+    fake_hermes.tools = ["catalogue"]
+    with pytest.raises(RuntimeError, match="render"):
+        setup._configure_hermes()
+
+
+def test_tools_turned_off_in_hermes_stay_red(fake_hermes):
+    fake_hermes.listing_tools = "1 of 2"
+    with pytest.raises(RuntimeError, match="some tools off"):
+        setup._configure_hermes()
+
+
+def test_setup_names_the_sign_in_for_the_configured_provider():
+    command = setup.hermes_sign_in_command(setup.hermes_model()["provider"])
+    assert (
+        command
+        == "docker compose exec hermes hermes auth add openai-codex --type oauth"
+    )
