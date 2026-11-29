@@ -475,7 +475,7 @@ VALUES = {"POSTHOG_PROJECT_ID": "7", "POSTHOG_PORT": "18999"}
 
 
 def test_check_1_passes_at_the_repeat_run_that_changes_nothing():
-    # Setup is the one command; it passes at the repeat run, healthy and changing nothing.
+    # Setup is the one command: it passes at the repeat run, healthy, changing nothing.
     stack = SetupStack([KEY, SIGN_IN, SIGN_IN])
     assert acceptance.check_setup(stack, lambda: None)[0] == "PASS"
     assert (

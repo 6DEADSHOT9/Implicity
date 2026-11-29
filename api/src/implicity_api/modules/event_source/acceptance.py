@@ -13,7 +13,7 @@ from typing import Callable
 from implicity_contracts.codec import SCHEMA
 from jsonschema import Draft202012Validator, FormatChecker
 
-from implicity_api.modules.event_source.posthog import PostHog
+from implicity_api.modules.event_source import posthog
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 EVENT = Draft202012Validator(
@@ -111,7 +111,7 @@ def scoped_query_client(compose: Compose, values: dict[str, str]):
     made = re.search(r"ACCEPTANCE_KEY_ID=(\S+)", out)[1]
     base = f"http://127.0.0.1:{values.get('POSTHOG_PORT', '18000')}"
     try:
-        yield PostHog(base, key), project
+        yield posthog.PostHog(base, key), project
     finally:
         _shell(compose, DELETE_KEY % made)
         if key_ids(compose) != before:
@@ -120,7 +120,9 @@ def scoped_query_client(compose: Compose, values: dict[str, str]):
             )
 
 
-def stored_events(client: PostHog, project_id: int, session_id: str) -> list[dict]:
+def stored_events(
+    client: posthog.PostHog, project_id: int, session_id: str
+) -> list[dict]:
     """Every event the store holds for one browser session, oldest first."""
     if not UUID.fullmatch(session_id):
         raise ValueError("a session id is a UUID")
@@ -188,7 +190,7 @@ def problems(
 
 
 def wait_for_events(
-    client: PostHog,
+    client: posthog.PostHog,
     project_id: int,
     session_id: str,
     *,
