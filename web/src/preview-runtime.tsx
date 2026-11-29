@@ -62,9 +62,9 @@ function PreviewExample({ entry, props, slots, label, onRendered, onFailed }: { 
     ...(Object.hasOwn(exampleProps, "open") ? { onOpenChange: update("open") } : {}),
     ...(Object.hasOwn(exampleProps, "docked") ? { onDockChange: update("docked") } : {}),
   };
-  // The wrapper has no box of its own (display: contents); it only says which elements are the skeleton's, so a test can
+  // The wrapper has no box of its own (display: contents in gallery.css); it only says which elements are the skeleton's, so a test can
   // tell them from the preview's notification host and anything else on the page.
-  return <PreviewBoundary label={label} onFailed={onFailed}><div data-skeleton-root="" style={{ display: "contents" }}>{entry.id === "WidgetPicker"
+  return <PreviewBoundary label={label} onFailed={onFailed}><div data-skeleton-root="">{entry.id === "WidgetPicker"
     ? <WidgetPickerExample entry={entry} props={props as z.infer<typeof propsSchema>} />
     : <entry.Component props={exampleProps} slots={slots} onAction={onAction} interactions={interactions} />}</div><Rendered onRendered={onRendered} /></PreviewBoundary>;
 }
