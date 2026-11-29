@@ -49,14 +49,18 @@ async function problems(page: Page, expected: Map<string, string[]>, look: (type
           if (html?.dataset.previewFailed) why.push(`preview ${html.dataset.previewFailed}`);
           if (html?.dataset.previewMounted !== `${wanted.signature}|${key}`) why.push(`mounted as ${html?.dataset.previewMounted ?? "nothing"}`);
           if (frame.title !== `${skeleton} · ${state}`) why.push(`frame is titled ${frame.title}`);
-          if (frame.width !== String(wanted.width)) why.push(`frame width ${frame.width}`);
+          // The viewport the skeleton really renders at, not the attribute a stylesheet can override.
+          const viewport = frame.contentWindow?.innerWidth;
+          if (frame.width !== String(wanted.width) || viewport !== wanted.width) why.push(`viewport ${viewport}px, expected ${wanted.width}px (frame width attribute ${frame.width})`);
           if (wanted.drawsNothing.includes(key)) {
             // Nothing to see, but a real, labelled, empty tray that says so to a screen reader.
             const group = root?.querySelector("[role='group'][aria-label='Attachments']");
             if (!group || !group.textContent?.includes("No attachments") || group.querySelector("img, [data-slot='attachment']")) why.push("empty tray is not an accessible empty group");
           } else {
-            if (!frame.checkVisibility() || frame.getBoundingClientRect().height < 2) why.push("not visible");
+            const shown = { checkVisibilityCSS: true, checkOpacity: true } as const;
+            if (!frame.checkVisibility(shown) || frame.getBoundingClientRect().height < 2) why.push("preview frame is not visible");
             if (!root?.childElementCount || root.getBoundingClientRect().height < 1) why.push("no content");
+            else if (!root.checkVisibility(shown) || [...root.children].every((child) => !(child as HTMLElement).checkVisibility(shown))) why.push("content is hidden");
           }
           const style = html ? getComputedStyle(html) : undefined;
           const wrong = Object.entries(wanted.tokens).filter(([name, value]) => style?.getPropertyValue(`--${name}`).trim() !== value).map(([name]) => name);
