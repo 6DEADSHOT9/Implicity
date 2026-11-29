@@ -11,6 +11,7 @@ from implicity_api.models.app import Message, MessageSpec
 from implicity_api.models.metadata import METADATA
 from implicity_api.modules import app as app_module
 from implicity_api.persistence import create_store
+from jsonschema import Draft202012Validator
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import create_engine, event
@@ -99,6 +100,63 @@ def test_catalogue_uses_current_registry_and_filters_by_role(registry_file):
 
             tools = await client.list_tools()
             assert {tool.name for tool in tools.tools} == {"catalogue", "render"}
+
+    anyio.run(check)
+
+
+def contract_spec_schema():
+    contracts = json.loads(
+        (ROOT / "contracts/python/implicity_contracts/schema.json").read_text()
+    )
+    return contracts["$defs"]["Spec"], contracts["$defs"]["SpecElement"]
+
+
+def test_render_advertises_the_message_spec_schema_from_the_contract(registry_file):
+    spec, element = contract_spec_schema()
+
+    async def check():
+        async with Client(create_server(registry_file=registry_file)) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            schema = tools["render"].input_schema
+            assert schema["required"] == ["message_spec"]
+            assert schema["properties"]["message_spec"] == {"$ref": "#/$defs/Spec"}
+            assert schema["$defs"] == {"Spec": spec, "SpecElement": element}
+            description = tools["render"].description
+            assert "catalogue" in description
+            assert "registry_version" in description
+
+    anyio.run(check)
+
+
+def test_render_input_schema_accepts_a_valid_spec_and_rejects_invented_shapes():
+    spec, element = contract_spec_schema()
+    schema = {"$ref": "#/$defs/Spec", "$defs": {"Spec": spec, "SpecElement": element}}
+    validator = Draft202012Validator(schema)
+    valid = {
+        "registry_version": 2,
+        "root": "card",
+        "elements": {"card": {"type": "Card", "props": {"title": "Hello"}}},
+    }
+    assert validator.is_valid(valid)
+    assert not validator.is_valid({"components": [{"type": "Card"}]})
+
+
+def test_render_still_rejects_an_invented_shape_without_storing(
+    registry_file, tmp_path
+):
+    bind = create_engine(f"sqlite:///{tmp_path / 'mcp-invented.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    app_store = create_store("app", bind)
+
+    async def check():
+        async with Client(create_server(registry_file, app_store)) as client:
+            result = await client.call_tool(
+                "render", {"message_spec": {"components": [{"type": "Card"}]}}
+            )
+            assert result.is_error
+            assert "Invalid message spec" in result.content[0].text
+        assert app_store.list(MessageSpec) == []
 
     anyio.run(check)
 

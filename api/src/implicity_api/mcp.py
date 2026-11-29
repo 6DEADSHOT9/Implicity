@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-from implicity_contracts.codec import decode_contract, encode_contract
+from implicity_contracts.codec import SCHEMA, decode_contract, encode_contract
 from implicity_contracts.generated import Spec
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
@@ -17,6 +17,21 @@ REGISTRY_FILE = PROJECT_ROOT / "contracts/generated/components/registry.json"
 Role = Literal["shell", "content", "panel", "home", "system"]
 MAX_MESSAGE_SPEC_ELEMENTS = 200
 MAX_MESSAGE_SPEC_DEPTH = 10
+# The advertised input schema is the contract's own Spec definition, never a copy.
+RENDER_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {"message_spec": {"$ref": "#/$defs/Spec"}},
+    "required": ["message_spec"],
+    "$defs": {name: SCHEMA["$defs"][name] for name in ("Spec", "SpecElement")},
+}
+RENDER_DESCRIPTION = (
+    "Validate and save one message spec, returning its app minted id. "
+    "Call catalogue first. registry_version is the catalogue's registry_version. "
+    "Each element's type is a component name from catalogue (never a shell "
+    "component), its props follow that component's props_schema, and the keys of "
+    "its slots are that component's slots, each listing ids of other elements. "
+    "root is the id of one element in elements."
+)
 
 
 def create_server(registry_file: Path = REGISTRY_FILE, store=app_store) -> MCPServer:
@@ -67,7 +82,10 @@ def create_server(registry_file: Path = REGISTRY_FILE, store=app_store) -> MCPSe
 
     @server.tool()
     def catalogue(role: Role | None = None) -> dict:
-        """List reviewed components, their props schema, slots, and limits."""
+        """List reviewed components, their props schema, slots, and limits.
+
+        A component's name is the type of a message spec element passed to render.
+        """
         registry = read_registry()
         components = registry["catalogue"]
         if role is not None:
@@ -79,9 +97,8 @@ def create_server(registry_file: Path = REGISTRY_FILE, store=app_store) -> MCPSe
             "components": components,
         }
 
-    @server.tool()
+    @server.tool(description=RENDER_DESCRIPTION)
     def render(message_spec: dict[str, Any]) -> dict[str, str]:
-        """Validate and save one message spec, returning its app minted id."""
         try:
             contract = decode_contract(json.dumps(message_spec, allow_nan=False))
             if not isinstance(contract, Spec):
@@ -134,4 +151,7 @@ def create_server(registry_file: Path = REGISTRY_FILE, store=app_store) -> MCPSe
         )
         return {"id": stored}
 
+    # shortcut: MCPServer has no public way to set a tool's input schema, so this
+    # reaches into its tool manager; revisit when the library offers one.
+    server._tool_manager.get_tool("render").parameters = RENDER_INPUT_SCHEMA
     return server
