@@ -34,7 +34,7 @@ Stage 1, foundation: the chat, the component gallery, behaviour capture and the 
 - **A Codex subscription:** every model call goes through Hermes, which signs in to it. Only you can
   do that sign-in.
 - **Free ports on this machine:** 5173 (app), 18000 (PostHog) and 18642 (Hermes); change them in `.env`
-  (`WEB_PORT`, `POSTHOG_PORT`, `HERMES_PORT`).
+  (`WEB_PORT`, `POSTHOG_PORT`, `HERMES_PORT`). `make acceptance` also needs 5322 and 5324, the engine demo's.
 
 ## Setup
 

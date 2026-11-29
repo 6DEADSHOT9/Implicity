@@ -297,7 +297,7 @@ Hermes is the agent, and it can draft and request but never apply.
 
 **The model.** Every model call goes through Hermes, with no exceptions. Codex is set in Hermes's configuration, so switching provider is a Hermes setting and Implicity's code never names one.
 
-**Tools.** The Implicity backend runs one MCP server, and Hermes connects to it like any other tool server, over the stack's internal network only. Hermes's own connections to other MCP servers are its configuration and are unaffected. The tools are independent of Hermes, so a different runtime could use them unchanged.
+**Tools.** The Implicity backend runs one MCP server, and Hermes connects to it like any other tool server, over the stack's internal network only. Setup registers the server with Hermes under the name `implicity` (the tool the model sees is `mcp__implicity__render`), and leaves any other connection alone. Hermes's own connections to other MCP servers are its configuration and are unaffected. The tools are independent of Hermes, so a different runtime could use them unchanged.
 
 | Tool | What it does |
 | --- | --- |
