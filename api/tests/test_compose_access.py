@@ -43,3 +43,11 @@ def test_the_gate_adds_its_secret_to_everything_it_forwards():
     caddyfile = (ROOT / "deploy" / "host-gate" / "Caddyfile").read_text()
     assert "reverse_proxy web-development:5173" in caddyfile
     assert "header_up X-Implicity-Host-Gate {$IMPLICITY_HOST_GATE_SECRET}" in caddyfile
+
+
+def test_the_readme_requires_an_engine_without_the_loopback_exposure_bugs():
+    readme = (ROOT / "README.md").read_text()
+    # Engine 28.2.x and 28.3.0 to 28.3.2 can expose loopback-published ports to the LAN
+    # after a firewalld reload (GHSA-x4rx-4gw3-53p4); 28.3.3 fixes it.
+    assert "Docker Engine 28.3.3 or newer" in readme
+    assert "Docker Engine 28 or newer" not in readme

@@ -40,4 +40,15 @@ describe("Vite development proxy to the API", () => {
     expect(received["x-implicity-host-gate"]).toBeUndefined();
     expect(received["x-forwarded-for"]).toBe("127.0.0.1");
   });
+
+  it("survives a malformed proof and judges that caller by its own address", async () => {
+    // Sent as raw bytes: one character fewer in UTF-8 terms than the secret has bytes.
+    const secret = "gate-secret";
+    const received = await route({ IMPLICITY_PROXY_SECRET: "shared-secret", IMPLICITY_HOST_GATE_SECRET: secret }, { "x-implicity-host-gate": "gate-secr\u00e9t" });
+    expect(received["x-forwarded-for"]).not.toBe(undefined);
+    expect(received["x-implicity-host-gate"]).toBeUndefined();
+    // The same server still answers an ordinary request and honours a valid proof.
+    const valid = await route({ IMPLICITY_PROXY_SECRET: "shared-secret", IMPLICITY_HOST_GATE_SECRET: secret }, { "x-implicity-host-gate": secret });
+    expect(valid["x-forwarded-for"]).toBe("127.0.0.1");
+  });
 });

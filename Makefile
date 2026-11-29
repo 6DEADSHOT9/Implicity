@@ -1,4 +1,4 @@
-.PHONY: install lint lint-python lint-typescript test test-python test-typescript contracts-generate contracts-check contracts-runtime-check registry-generate registry-check token-styles-check up-development up-production down compose-smoke setup
+.PHONY: install lint lint-python lint-typescript test test-python test-typescript contracts-generate contracts-check contracts-runtime-check registry-generate registry-check token-styles-check up-development up-production down compose-smoke compose-access-smoke setup
 
 PNPM = npx --yes pnpm@12.23.0
 NODE = node
@@ -62,3 +62,6 @@ down:
 
 compose-smoke:
 	./scripts/compose-smoke.sh
+
+compose-access-smoke:
+	./scripts/compose-access-smoke.sh
