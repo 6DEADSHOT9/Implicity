@@ -39,6 +39,11 @@ type on the Proposal, and proposal events copy it from the stored Proposal.
 | `answer_regenerated`, `generation_stopped` | `seconds_since_answer` | number, 0 or more |
 | `message_edited` | `seconds_since_answer` | number or null when edited before an answer began |
 
+`signals.json` holds the thresholds behind the summary statistics (pause and
+burst lengths, scroll-back distance, hesitation time, target size, active-time
+cap) and their rounding. Their meaning and units are in `docs/contracts.md`,
+"Summary measurements (T19)".
+
 Every summary measurement group is required. Counts never use null; nullable
 measurements use null only when no sample exists.
 

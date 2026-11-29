@@ -104,7 +104,8 @@ function ConversationChat({ conversation, temporary, onTemporaryChat, onQuotaRef
     messages: conversation.messages.map(toUIMessage),
     transport: new DefaultChatTransport({ api: "/api/chat" }),
     onFinish: ({ message, isAbort, isDisconnect, isError }) => {
-      if (!isDisconnect && !isError && (!isAbort || messageText(message))) setFinishedAnswer(message);
+      // A stopped answer stays on screen but never finishes, so it is not an answer shown.
+      if (!isAbort && !isDisconnect && !isError) setFinishedAnswer(message);
     },
   });
   const contentKey = messages.map(messageText).join("\n\n");
