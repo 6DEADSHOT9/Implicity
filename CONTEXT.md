@@ -102,6 +102,10 @@ _Avoid_: Generated UI, widget (a widget lives on Home)
 A named set of token values with a light and a dark variant.
 _Avoid_: Theme, skin
 
+**Temporary chat**:
+A chat the person steps outside of learning for: it is kept only while it is open, never appears in their chats, and teaches Implicity nothing.
+_Avoid_: Incognito, private mode
+
 **Mode**:
 Whether the light or the dark variant of a look is in effect.
 _Avoid_: Using "mode" for temporary chat, for CodeBlock variants, or for a dimension's change policy
