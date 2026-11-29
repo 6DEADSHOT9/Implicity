@@ -709,3 +709,12 @@ def test_the_sign_in_the_runner_prints_is_the_pinned_command_for_this_stack(
     assert status == "NEEDS A PERSON"
     assert stack.command("exec", "hermes", "hermes", "auth", "add") in detail
     assert stack.resume_command() in detail
+
+
+def test_the_render_prompt_asks_in_plain_words_and_does_not_hand_over_the_spec_shape():
+    # #176 made the Render tool advertise the message spec schema, so the check proves an ordinary turn.
+    prompt = acceptance.RENDER_PROMPT
+    assert not any(
+        word in prompt for word in ("{", "registry_version", "elements", "root")
+    )
+    assert "card" in prompt.lower() or "table" in prompt.lower()
