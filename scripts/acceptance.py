@@ -35,21 +35,38 @@ RENDER_PROMPT = (
     "holding a single Card whose props follow the catalogue. Then say done."
 )
 
-# Created inside PostHog's own container, as the owner would in its UI (README: Development).
-BOOTSTRAP = f"""
-import json, time
-from posthog.models import User
+# Run inside PostHog's own container, as the owner would in its UI (README: Setup).
+MINT_KEY = """
 from posthog.models.personal_api_key import PersonalAPIKey
 from posthog.models.utils import generate_random_token_personal, hash_key_value, mask_key_value
 
-_, team, user = User.objects.bootstrap(
-    organization_name="Acceptance", email=f"acceptance-{{time.time_ns()}}@example.invalid",
-    password="acceptance-password-123", first_name="Acceptance", is_staff=True)
 key = generate_random_token_personal()
-PersonalAPIKey.objects.create(user=user, team=team, label="Acceptance", scopes={SCOPES!r},
+PersonalAPIKey.objects.create(user=user, team=team, label=%r, scopes=%r,
     secure_value=hash_key_value(key), mask_value=mask_key_value(key))
 print("ACCEPTANCE_KEY=" + key)
 """
+NEW_ACCOUNT = """
+import time
+from posthog.models import User
+
+_, team, user = User.objects.bootstrap(
+    organization_name="Acceptance", email=f"acceptance-{time.time_ns()}@example.invalid",
+    password="acceptance-password-123", first_name="Acceptance", is_staff=True)
+"""
+EXISTING_ACCOUNT = """
+from posthog.models import Team
+
+team = Team.objects.get(id=%s)
+user = team.organization.members.first()
+"""
+
+
+def posthog_key(cwd: Path, account: str, label: str, scopes: list[str]) -> str:
+    """A personal API key made inside the stack's PostHog; the person's own is never read."""
+    script = account + MINT_KEY % (label, scopes)
+    out = compose(cwd, "exec", "-T", "posthog", "python", "manage.py", "shell",
+                  input=script, capture_output=True).stdout  # fmt: skip
+    return re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
 
 
 def parse_env(text: str) -> dict[str, str]:
@@ -98,6 +115,30 @@ def render_outputs(parts: list[dict]) -> list[dict]:
         for part in parts
         if part["type"] == "tool-output-available" and part["toolCallId"] in calls
     ]
+
+
+def spec_id(value, depth=0):
+    """The id `render` returned, wherever Hermes wrapped it (as the chat relay reads it)."""
+    if depth > 5:
+        return None
+    if isinstance(value, dict):
+        if isinstance(value.get("id"), str):
+            return value["id"]
+        value = [
+            value[key]
+            for key in ("result", "text", "content", "output")
+            if key in value
+        ]
+    if isinstance(value, list):
+        return next(
+            (found for item in value if (found := spec_id(item, depth + 1))), None
+        )
+    if isinstance(value, str):
+        try:
+            return spec_id(json.loads(value), depth + 1)
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 def exit_code(results: dict[str, tuple[str, str]]) -> int:
@@ -209,7 +250,7 @@ def check_chat(cwd: Path, web: str) -> tuple[str, str]:
         )
     return (
         PASS,
-        f"a turn answered through Hermes, and the model called Render ({len(rendered)} result)",
+        f"a turn answered through Hermes, and the model called Render and the app stored its message spec ({rendered[0]})",
     )
 
 
@@ -229,7 +270,13 @@ def stack_checks(cwd: Path, env: dict[str, str]) -> dict[str, tuple[str, str]]:
     browser_env = {
         "ACCEPTANCE_WEB_URL": web,
         "ACCEPTANCE_POSTHOG_URL": posthog,
-        "ACCEPTANCE_POSTHOG_KEY": env.get("POSTHOG_PERSONAL_API_KEY", ""),
+        # Reading events needs query:read, which the setup key does not carry.
+        "ACCEPTANCE_POSTHOG_KEY": posthog_key(
+            cwd,
+            EXISTING_ACCOUNT % env["POSTHOG_PROJECT_ID"],
+            "Acceptance query",
+            ["query:read"],
+        ),
         "ACCEPTANCE_POSTHOG_PROJECT": env.get("POSTHOG_PROJECT_ID", ""),
     }
     return {
@@ -268,9 +315,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
         if not healthy:
             return results
         # The one-time PostHog account and key are made in its UI by a person; here the same objects are made directly.
-        out = compose(clone, "exec", "-T", "posthog", "python", "manage.py", "shell",
-                      input=BOOTSTRAP, capture_output=True).stdout  # fmt: skip
-        key = re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
+        key = posthog_key(clone, NEW_ACCOUNT, "Acceptance setup", SCOPES)
         with (clone / ".env").open("a") as stream:
             stream.write(f"POSTHOG_PERSONAL_API_KEY={key}\n")
         second = run(["make", "setup"], cwd=clone, env=setup_env, check=False)

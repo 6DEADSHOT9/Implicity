@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
@@ -50,3 +52,67 @@ def test_env_values_are_read_and_free_ports_differ():
         "B": "two",
     }
     assert len(set(acceptance.free_ports(3))) == 3
+
+
+def _stub_web(render_works):
+    """A web server that answers like the chat API, for check 2's logic."""
+    turns = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, body, kind="application/json"):
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+            self.wfile.write(
+                body if isinstance(body, bytes) else json.dumps(body).encode()
+            )
+
+        def do_POST(self):
+            size = int(self.headers["Content-Length"])
+            body = json.loads(self.rfile.read(size))
+            if self.path == "/api/conversations":
+                return self.reply({"id": "c1"})
+            turns.append(body["messages"][-1]["parts"][0]["text"])
+            parts = [{"type": "text-delta", "id": "t", "delta": "PONG"}]
+            if len(turns) == 2 and render_works:
+                parts = PARTS
+            self.reply(
+                "".join(f"data: {json.dumps(p)}\n\n" for p in parts).encode(),
+                "text/event-stream",
+            )
+
+        def do_GET(self):
+            self.reply({"messages": [{"role": "user"}, {"role": "assistant"}]})
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def test_chat_check_passes_only_when_the_model_calls_render(monkeypatch):
+    monkeypatch.setattr(acceptance, "codex_signed_in", lambda cwd: True)
+    for render_works, expected in ((True, "PASS"), (False, "FAIL")):
+        server, web = _stub_web(render_works)
+        try:
+            status, detail = acceptance.check_chat(Path("."), web)
+        finally:
+            server.shutdown()
+        assert status == expected, detail
+
+
+def test_chat_check_asks_the_owner_to_sign_in_and_never_fakes_it(monkeypatch):
+    monkeypatch.setattr(acceptance, "codex_signed_in", lambda cwd: False)
+    status, detail = acceptance.check_chat(Path("/stack"), "http://127.0.0.1:1")
+    assert status == "NEEDS A PERSON"
+    assert "hermes auth add openai-codex" in detail and "/stack" in detail
+
+
+def test_a_render_result_counts_only_when_it_carries_a_spec_id():
+    wrapped = {"content": [{"type": "text", "text": '{"id": "s1"}'}]}
+    assert acceptance.spec_id({"id": "s1"}) == "s1"
+    assert acceptance.spec_id(wrapped) == "s1"
+    assert acceptance.spec_id({"content": [{"text": "Invalid message spec"}]}) is None
+    assert acceptance.spec_id("Invalid message spec: bad") is None

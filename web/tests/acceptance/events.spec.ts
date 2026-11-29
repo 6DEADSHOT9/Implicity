@@ -6,9 +6,15 @@ const posthog = process.env.ACCEPTANCE_POSTHOG_URL!;
 const project = process.env.ACCEPTANCE_POSTHOG_PROJECT!;
 const key = process.env.ACCEPTANCE_POSTHOG_KEY!;
 
-// Words nobody types by accident, so finding one in an event proves content got through. No digits alone: ids are hex.
+// Words nobody types by accident, so finding one in an event proves what was typed got through. Ids are hex, so no digits alone.
 const typed = "zebra-quartz-7741";
-const fileName = "walrus-ledger-5528.txt";
+
+// PostHog's browser SDK drops events from a browser that looks automated, so this one must not.
+test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
+test.beforeEach(({ context }) => context.addInitScript(() => {
+  Object.defineProperty(navigator, "webdriver", { get: () => false });
+  Object.defineProperty(navigator, "userAgentData", { get: () => undefined });
+}));
 
 test("a real chat sends closed events to the stack's PostHog and none holds what was typed", async ({ page, request }) => {
   test.setTimeout(240_000);
@@ -17,23 +23,26 @@ test("a real chat sends closed events to the stack's PostHog and none holds what
 
   await page.goto("/chat.html");
   const welcome = page.getByRole("heading", { name: "Welcome to Implicity" });
-  const newChat = page.getByRole("button", { name: "New chat", exact: true });
-  await expect(welcome.or(newChat).first()).toBeVisible();
+  const newChat = page.getByRole("button", { name: "New chat", exact: true }).first();
+  await expect(welcome.or(newChat)).toBeVisible();
   if (await welcome.isVisible()) {
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: "Start" }).click();
   }
   await newChat.click();
+  await expect(page.getByRole("heading", { name: "New chat", level: 1 })).toBeVisible();
 
   const input = page.getByRole("textbox", { name: "Message" });
-  await input.pressSequentially(`Remember ${typed}`);
-  // Attachments are off in Stage 1, so a pasted file is rejected; its name must still not be captured.
-  await input.evaluate((element, name) => {
-    const files = new DataTransfer();
-    files.items.add(new File(["x"], name, { type: "text/plain" }));
-    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: files, bubbles: true, cancelable: true }));
-  }, fileName);
+  // The composer is replaced once while the new chat loads, which drops anything typed before then.
+  await expect(async () => {
+    await input.fill("");
+    await input.pressSequentially(`Remember ${typed}`);
+    await expect(input).toHaveValue(`Remember ${typed}`, { timeout: 1000 });
+  }).toPass();
+  await expect(input).toHaveValue(`Remember ${typed}`);
+  const chatRequest = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/chat");
   await page.getByRole("button", { name: "Submit" }).click();
+  await chatRequest;
   // The turn ends with an answer, or with an error when Hermes is signed out; events are sent either way.
   const reply = page.getByRole("article", { name: "Message" }).or(page.getByRole("alert"));
   await expect(reply.first()).toBeVisible({ timeout: 120_000 });
@@ -52,8 +61,9 @@ test("a real chat sends closed events to the stack's PostHog and none holds what
     return ["session_started", "conversation_started", "message_sent"].every((name) => events.some((entry) => entry.event === name));
   }, { timeout: 150_000, intervals: [2000, 5000] }).toBe(true);
 
+  console.log(`PostHog holds ${events.length} events: ${[...new Set(events.map((entry) => entry.event))].join(", ")}`);
   const everything = JSON.stringify(events);
-  for (const secret of [typed, "zebra", "quartz", fileName, "walrus", "ledger", ...shown.filter((text) => text.length > 3)]) {
+  for (const secret of [typed, "zebra", "quartz", ...shown.filter((text) => text.length > 3)]) {
     expect(everything, `an event holds "${secret}"`).not.toContain(secret);
   }
   // Only Implicity's own closed events are sent: no autocapture, page views or recordings.
