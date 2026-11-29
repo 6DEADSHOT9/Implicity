@@ -4,6 +4,7 @@ from typing import Any
 from sqlalchemy import JSON, event, literal, select, update
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
@@ -235,13 +236,67 @@ class ModuleStore:
             return False
         return True
 
-    def delete(self, model: type, row_id: str) -> dict | None:
-        """Delete one row of the module's own table; its data, or None if none."""
+    def delete(
+        self, model: type, row_id: str, expected: dict | None = None
+    ) -> dict | None:
+        """Delete one row of the module's own table; its data, or None if none.
+
+        With `expected`, only a row still holding exactly that data goes, so a row
+        that changed since it was read is left for the next attempt.
+        """
         _check_model(model, self.__owner)
-        with self._session() as session, session.begin():
-            return session.execute(
-                sa_delete(model).where(model.id == row_id).returning(model.data)
-            ).scalar_one_or_none()
+        if expected is None:
+            with self._session() as session, session.begin():
+                return session.execute(
+                    sa_delete(model).where(model.id == row_id).returning(model.data)
+                ).scalar_one_or_none()
+        try:
+            with self._session() as session, session.begin():
+                row = session.execute(
+                    select(model).where(model.id == row_id).with_for_update()
+                ).scalar_one_or_none()
+                if row is None or row.data != expected:
+                    return None
+                data = row.data
+                session.delete(row)
+                session.flush()
+                return data
+        except StaleDataError:
+            return None
+
+    def move(self, source: type, target: type, row_id: str, merge: Any) -> bool:
+        """Move one row's data into another table of the module, in one transaction.
+
+        `merge(source data, existing target data or None)` gives the data the target
+        row holds afterwards; the source row is gone in the same commit. A stop at any
+        point leaves the data in one place, and two moves of one row serialise: the
+        loser finds nothing to move. True when this call moved it.
+        """
+        _check_model(source, self.__owner)
+        _check_model(target, self.__owner)
+        for _attempt in range(3):
+            try:
+                with self._session() as session, session.begin():
+                    moved = session.execute(
+                        select(source).where(source.id == row_id).with_for_update()
+                    ).scalar_one_or_none()
+                    if moved is None:
+                        return False
+                    existing = session.execute(
+                        select(target).where(target.id == row_id).with_for_update()
+                    ).scalar_one_or_none()
+                    data = merge(moved.data, existing.data if existing else None)
+                    if existing is None:
+                        session.add(target(id=row_id, session_id=None, data=data))
+                    else:
+                        existing.data = data
+                    session.delete(moved)
+                    session.flush()
+                return True
+            except (StaleDataError, IntegrityError):
+                # A concurrent move won (SQLite takes no row locks): look again.
+                continue
+        return False
 
     def temporary_conversation_ids(
         self, *, conversation_ids: list[str] | None = None, before: str | None = None

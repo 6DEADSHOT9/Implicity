@@ -66,6 +66,4 @@ def discard_expired_temporary_chats(app_store=store, now=None, get_agent=None) -
         if handled
         else []
     )
-    if get_agent is not None:
-        get_agent().retry_pending_deletions()
     return len(removed)

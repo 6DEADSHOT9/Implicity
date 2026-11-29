@@ -18,6 +18,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from implicity_api.access import RequireDevicePasscode
 from implicity_api.backup import daily_backups
+from implicity_api.db import engine
+from implicity_api.stores.agent_snapshot import retry_pending_hermes_deletions
 from implicity_api.stores.app import (
     discard_expired_temporary_chats,
     discard_unattached_message_specs,
@@ -126,9 +128,11 @@ async def cleanup_message_specs() -> None:
         logger.exception("Unattached message spec cleanup failed")
 
 
-async def cleanup_temporary_chats(get_agent=None) -> None:
+async def cleanup_temporary_chats(get_agent=None, bind=engine) -> None:
     try:
-        await asyncio.to_thread(discard_expired_temporary_chats, get_agent)
+        await asyncio.to_thread(discard_expired_temporary_chats, get_agent, bind)
+        # The Agent's own housekeeping: it checks its own table, the App never does.
+        await asyncio.to_thread(retry_pending_hermes_deletions, get_agent, bind)
     except Exception:
         logger.exception("Temporary chat cleanup failed")
 

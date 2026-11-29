@@ -221,32 +221,43 @@ def test_the_daily_cleanup_keeps_a_chat_the_agent_could_not_handle(tmp_path):
     assert remaining == {made["new-temporary"], made["old-ordinary"], older}
 
 
-def test_startup_cleanup_builds_the_agent_only_when_there_is_something_to_do(tmp_path):
+def test_the_cleanup_removes_chats_without_touching_the_agents_storage(tmp_path):
     from datetime import datetime, timezone
 
-    from implicity_api.models.agent import PendingDeletion
+    from implicity_api.models.app import Conversation as AppConversation
     from implicity_api.stores.app import discard_expired_temporary_chats
 
     now = datetime.now(timezone.utc)
-    bind = create_engine(f"sqlite:///{tmp_path / 'startup.db'}")
+    bind = create_engine(f"sqlite:///{tmp_path / 'app-only.db'}")
+    # Only the App's own tables exist: any query of the Agent's would fail.
+    METADATA["app"].create_all(bind)
+    app_store = create_store("app", bind)
+    old = create_conversation(app_store, now.replace(year=2020), True).id
+    kept = create_conversation(app_store, now, False).id
+    agent = FakeAgent()
+    assert discard_expired_temporary_chats(lambda: agent, bind) == 1
+    assert agent.deleted == [old]
+    assert [row.id for row in app_store.list(AppConversation)] == [kept]
+
+
+def test_housekeeping_has_the_agent_retry_what_hermes_has_not_confirmed(tmp_path):
+    import asyncio
+
+    from implicity_api.app import cleanup_temporary_chats
+    from implicity_api.models.agent import PendingDeletion
+
+    bind = create_engine(f"sqlite:///{tmp_path / 'housekeeping.db'}")
     for metadata in METADATA.values():
         metadata.create_all(bind)
-    app_store = create_store("app", bind)
-    create_conversation(app_store, now, True)
-    create_conversation(app_store, now, False)
-
-    def refuse():
-        raise AssertionError("no agent is needed when there is nothing to do")
-
-    assert discard_expired_temporary_chats(refuse, bind) == 0
-    # A pending Hermes delete is something to do, even with no chat left to remove.
+    agent = FakeAgent()
+    agent.retried = 0
+    agent.retry_pending_deletions = lambda: setattr(agent, "retried", agent.retried + 1)
+    asyncio.run(cleanup_temporary_chats(lambda: agent, bind))
+    assert agent.retried == 0
     create_store("agent", bind).put(
         PendingDeletion(
             id="550e8400-e29b-41d4-a716-446655440700", session_id=None, data={}
         )
     )
-    agent = FakeAgent()
-    agent.retried = 0
-    agent.retry_pending_deletions = lambda: setattr(agent, "retried", agent.retried + 1)
-    assert discard_expired_temporary_chats(lambda: agent, bind) == 0
+    asyncio.run(cleanup_temporary_chats(lambda: agent, bind))
     assert agent.retried == 1

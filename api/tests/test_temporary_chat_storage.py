@@ -363,3 +363,59 @@ def test_a_send_during_the_last_step_of_a_leave_leaves_no_message(stores, how):
     assert "held" not in errors
     assert isinstance(errors.get("intruder", ValueError()), ValueError)
     nothing_left(app_store)
+
+
+def test_overlapping_leaves_never_lose_the_hermes_ids(stores):
+    """Two leaves of one chat, and a retry, in any order: no id is lost."""
+    from implicity_api.models.agent import AgentSession, PendingDeletion
+    from implicity_api.modules.agent import HermesAgent
+
+    bind, _, _ = stores
+    agent_store = create_store("agent", bind)
+    # Nothing listens here, so Hermes confirms nothing and every id must stay.
+    agent = HermesAgent(agent_store, "http://127.0.0.1:9", "test-key")
+    ids = [f"550e8400-e29b-41d4-a716-4466554409{n:02d}" for n in range(12)]
+    for conversation_id in ids:
+        agent_store.put(
+            AgentSession(
+                id=conversation_id,
+                session_id=conversation_id,
+                data={
+                    "hermes_session_ids": [f"hermes-{conversation_id}"],
+                    "hermes_response_ids": [f"resp-{conversation_id}"],
+                },
+                instructions=None,
+            )
+        )
+    failures = []
+
+    def worker(action, barrier):
+        for conversation_id in ids:
+            barrier.wait()
+            try:
+                action(conversation_id)
+            except Exception as error:  # a lost race is a failure here
+                failures.append(error)
+
+    barrier = threading.Barrier(3)
+    threads = [
+        threading.Thread(target=worker, args=(agent.delete_conversation, barrier)),
+        threading.Thread(target=worker, args=(agent.delete_conversation, barrier)),
+        threading.Thread(
+            target=worker,
+            args=(lambda _id: agent.retry_pending_deletions(), barrier),
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+    assert failures == []
+    for conversation_id in ids:
+        assert agent_store.get(AgentSession, conversation_id) is None
+        pending = agent_store.get(PendingDeletion, conversation_id)
+        assert pending is not None
+        assert pending.data == {
+            "hermes_session_ids": [f"hermes-{conversation_id}"],
+            "hermes_response_ids": [f"resp-{conversation_id}"],
+        }

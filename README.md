@@ -93,14 +93,17 @@ answers too. Hermes v0.23.4 has two delete calls for this (`DELETE /api/sessions
 /v1/responses/{id}`) and cannot look the ids up by conversation, so the Agent keeps the ids it sees
 during each turn. Hermes's own clean-up does not help: its session auto-prune is off by default, and
 turning it on would also prune your ordinary chats, so the app does not rely on it. Instead the
-Agent keeps a record of every Hermes delete that is not yet confirmed and retries it at startup and
-once a day while the app runs, until Hermes confirms or says the session is gone. A leave during a
-turn, before Hermes has said which session it made, is recorded the same way, and the id is deleted
-once it is known. Your ordinary chats are never touched. What this guarantees: while the app runs,
-the text of a temporary chat leaves Hermes after at most one day of Hermes being reachable (a turn
-Hermes is still running when it is retried waits for the next retry). It does not guarantee anything
-while Hermes is unreachable, and the bytes are only gone from Hermes's database file when Hermes
-reuses its free space. Backups never contain a temporary chat or its Agent mapping.
+Agent keeps a record of every Hermes delete that is not yet confirmed, and retries it at startup
+and once a day while the app runs, until Hermes confirms or says the session is gone. Hermes is
+asked to delete the session first, and only then the stored answers: while a turn is running Hermes
+refuses (409) and may still write the answer again, so nothing is deleted until the turn that was
+cut off has settled (about a minute after it ends). A leave during a turn, even before Hermes has
+said which session and answer it made, is recorded the same way, and its ids are deleted once they
+are known. Your ordinary chats are never touched. What this guarantees: while the app runs and
+Hermes is reachable, a chat left with no turn running is deleted from Hermes at once, and one left
+during a turn at the first retry after that turn has settled, which is the next start or the next
+daily cleanup, so up to a day later. Nothing is promised while Hermes is unreachable, and the bytes
+are only gone from Hermes's database file when Hermes reuses its free space. Backups never contain a temporary chat or its Agent mapping.
 
 PostHog serves plain HTTP only on a loopback-bound port; its secure redirect and
 secure cookies are disabled for this local-only endpoint. The capture proxy routes

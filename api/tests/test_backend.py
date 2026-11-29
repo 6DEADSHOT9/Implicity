@@ -632,3 +632,29 @@ def test_lifespan_catches_up_after_midnight_was_missed(tmp_path, monkeypatch):
         assert copied.wait(timeout=3)
     assert (backup_dir / "2026-11-24.db").exists()
     assert (backup_dir / "2026-11-25.db").exists()
+
+
+def test_a_modules_storage_code_reaches_only_its_own_tables_and_models():
+    """The stores folder is checked like the modules folder: a store importing another
+    module's storage, models or module is a way round the owner-bound store."""
+    stores = SOURCE_ROOT / "stores"
+    shared = {"message_spec"}
+    for path in stores.glob("*.py"):
+        if path.name == "__init__.py":
+            continue
+        owner = path.stem.split("_")[0]
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                for kind in ("stores", "models", "modules"):
+                    prefix = f"implicity_api.{kind}."
+                    if name.startswith(prefix):
+                        other = name[len(prefix) :].split(".")[0]
+                        assert other.split("_")[0] == owner or other in shared, (
+                            f"{path.name} reaches into the {other} {kind}"
+                        )

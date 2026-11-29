@@ -7,7 +7,6 @@ from sqlalchemy.engine import Engine
 
 from implicity_api.db import engine
 from implicity_api.models.message_spec import message_specs
-from implicity_api.stores.agent_snapshot import has_pending_deletions
 
 logger = logging.getLogger(__name__)
 UNATTACHED_MESSAGE_SPEC_RETENTION = timedelta(days=1)
@@ -146,18 +145,6 @@ def ask_agent_to_delete(
     return handled
 
 
-def retry_pending_hermes_deletions(
-    get_agent: Callable | None, bind: Engine = engine
-) -> None:
-    """Have the Agent retry the Hermes deletes it still holds (startup and daily)."""
-    if get_agent is None or not has_pending_deletions(bind):
-        return
-    try:
-        get_agent().retry_pending_deletions()
-    except Exception:
-        logger.exception("The Agent could not retry its pending Hermes deletions")
-
-
 def discard_expired_temporary_chats(
     get_agent: Callable | None = None, bind: Engine = engine
 ) -> int:
@@ -168,7 +155,6 @@ def discard_expired_temporary_chats(
         if handled
         else []
     )
-    retry_pending_hermes_deletions(get_agent, bind)
     return len(removed)
 
 
