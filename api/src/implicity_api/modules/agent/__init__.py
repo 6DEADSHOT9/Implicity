@@ -550,10 +550,7 @@ class HermesAgent:
         if not isinstance(message, UserMessage):
             raise TypeError("message must be UserMessage")
         conversation_id = str(uuid.UUID(conversation_id))
-        session = self._store.get(AgentSession, conversation_id)
-        if session is None:
-            raise ValueError("Conversation has not been started")
-        if not self._api_key:
+        if not self._api_key and self._store.get(AgentSession, conversation_id):
             raise RuntimeError("Hermes API key is not configured")
         cancelled = asyncio.Event()
         with self._active_lock:
@@ -565,6 +562,17 @@ class HermesAgent:
             with self._active_lock:
                 if self._active.get(conversation_id) is cancelled:
                     self._active.pop(conversation_id, None)
+
+        # Registered before the mapping is read: a leave that takes the mapping after
+        # this read finds the turn running and keeps its pending record for the id,
+        # and one that took it earlier is seen here, so no turn starts unrecorded.
+        try:
+            session = self._store.get(AgentSession, conversation_id)
+            if session is None:
+                raise ValueError("Conversation has not been started")
+        except BaseException:
+            release()
+            raise
 
         return self._send_admitted(
             conversation_id, message, turn_type, session, cancelled

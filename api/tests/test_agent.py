@@ -1456,6 +1456,122 @@ def test_a_browser_disconnect_through_the_chat_route_still_clears_the_session(
         assert _pending(agent_store, chat["id"]) is None
 
 
+def _asgi(app, method, path, body=None):
+    """One real request to the app, on an event loop of its own: (status, body)."""
+    raw = json.dumps(body).encode() if body is not None else b""
+
+    async def run():
+        finished = asyncio.Event()
+        sent = []
+        asked = False
+
+        async def receive():
+            nonlocal asked
+            if not asked:
+                asked = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            await finished.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                finished.set()
+
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 1234),
+            },
+            receive,
+            send,
+        )
+        status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        return status, b"".join(m.get("body", b"") for m in sent)
+
+    return asyncio.run(run())
+
+
+def test_a_send_racing_a_leave_cannot_start_a_turn_whose_session_is_lost(
+    hermes_sessions, tmp_path, monkeypatch
+):
+    """Two real requests: the send reads the mapping, the leave hands the chat to the
+    Agent, and the send then runs while the App's own delete is still to come."""
+    from datetime import datetime, timezone
+
+    hermes = hermes_sessions
+    bind = _engine(tmp_path)
+    agent_store = create_store("agent", bind)
+    app_store = create_store("app", bind)
+    agent = HermesAgent(agent_store, hermes.url, "test-key")
+    app = create_app(chat_agent=agent, app_store_override=app_store)
+    conversation = create_conversation(app_store, datetime.now(timezone.utc), True)
+    agent.start_conversation(conversation.id, temporary=True)
+
+    read_the_mapping, go_on = threading.Event(), threading.Event()
+    handed_over, commit = threading.Event(), threading.Event()
+    real_get = type(agent_store).get
+    real_delete = type(app_store).delete_temporary_conversations
+
+    def get_then_wait(self, model, row_id):
+        row = real_get(self, model, row_id)
+        if model is AgentSession and threading.current_thread().name == "send":
+            read_the_mapping.set()
+            assert go_on.wait(10)
+        return row
+
+    def hand_over_then_wait(self, **kwargs):
+        # The Agent has the chat; the App has not yet deleted its own rows.
+        handed_over.set()
+        assert commit.wait(10)
+        return real_delete(self, **kwargs)
+
+    monkeypatch.setattr(type(agent_store), "get", get_then_wait)
+    monkeypatch.setattr(
+        type(app_store), "delete_temporary_conversations", hand_over_then_wait
+    )
+    sent = {}
+    chat = {
+        "id": conversation.id,
+        "session_id": "550e8400-e29b-41d4-a716-446655440099",
+        "messages": [{"role": "user", "parts": [{"type": "text", "text": "Hi"}]}],
+    }
+    sender = threading.Thread(
+        name="send",
+        target=lambda: sent.update(result=_asgi(app, "POST", "/api/chat", chat)),
+    )
+    leaver = threading.Thread(
+        name="leave",
+        target=lambda: sent.update(
+            left=_asgi(app, "DELETE", f"/api/conversations/{conversation.id}")
+        ),
+    )
+    sender.start()
+    assert read_the_mapping.wait(10)
+    leaver.start()
+    assert handed_over.wait(10)
+    go_on.set()
+    sender.join(timeout=15)
+    commit.set()
+    leaver.join(timeout=15)
+    assert sent["left"][0] == 204
+    _wait_for(lambda: not agent._active)
+    # Either the turn never started, or its session is queued until Hermes confirms.
+    agent.retry_pending_deletions()
+    assert hermes.state.live == set()
+    assert agent_store.get(AgentSession, conversation.id) is None
+    assert _pending(agent_store, conversation.id) is None
+
+
 def test_the_wait_for_hermes_headers_is_bounded(hermes_sessions, tmp_path, monkeypatch):
     hermes = hermes_sessions
     monkeypatch.setattr(agent_module, "HEADERS_WAIT_SECONDS", 0.3)

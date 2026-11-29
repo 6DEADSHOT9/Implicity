@@ -105,16 +105,18 @@ Hermes is reachable, a chat left with no turn running is deleted from Hermes at 
 during a turn at the next start or the next daily cleanup, so up to a day later. A chat left, or a browser closed, while a turn is
 being started is covered when the app stays up: Hermes starts the turn before it sends the response
 headers that name its session, and the Agent waits up to five seconds for them even when the browser
-has gone. Three things can still leave a temporary turn's session in Hermes with no record of it,
-and the app cannot find it again, because Hermes's Responses API accepts no session id from the
-client (only its separate session API does, and that stream does not carry the tool results the app
-shows) and cannot list sessions by chat: the app process stopping between Hermes starting the turn
-and the headers arriving; Hermes withholding the headers for more than five seconds after the
-browser has gone; and the Agent's own storage failing at the moment it writes the session id. Such a
-session stays in Hermes until Hermes's own clean-up (off by default) or you delete it. Nothing is promised while Hermes is
-unreachable, and the bytes are only gone from Hermes's database file when Hermes reuses its free
-space. How a cut-off turn behaves is checked against a stand-in built from
-Hermes's source, not against a real model turn. Backups never contain a temporary chat or its Agent mapping.
+has gone. Everything above holds for the sessions the Agent has recorded. Four things can still leave
+a temporary turn's session in Hermes with no record of it, and the app cannot find it again, because
+Hermes's Responses API accepts no session id from the client (only its separate session API does,
+and that stream does not carry the tool results the app shows) and cannot list sessions by chat:
+the app process stopping at any point before the id has been written to the Agent's storage (from
+Hermes starting the turn until that write, not only until the headers arrive); Hermes admitting the
+turn and then dropping the connection before it sends a response, even with the browser still
+connected and Hermes reachable again; Hermes withholding the headers for more than five seconds
+after the browser has gone; and the Agent's own storage failing at the moment it writes the id. Such
+a session stays in Hermes until Hermes's own clean-up (off by default) or you delete it. Nothing is
+promised while Hermes is unreachable, and the bytes are only gone from Hermes's database file when
+Hermes reuses its free space. Backups never contain a temporary chat or its Agent mapping.
 
 PostHog serves plain HTTP only on a loopback-bound port; its secure redirect and
 secure cookies are disabled for this local-only endpoint. The capture proxy routes
