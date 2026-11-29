@@ -71,8 +71,9 @@ def clean_environ(base: dict[str, str], directory: Path) -> dict[str, str]:
 
     Compose lets an exported variable beat the project's .env and flags, and setup lets one
     beat the values it generates, so a stray COMPOSE_PROJECT_NAME or WEB_PORT would send
-    this run to someone else's stack. Everything .env.example names, and every COMPOSE_*
-    variable, is dropped; the run then sets its own.
+    this run to someone else's stack, and an exported PYTHONPATH or virtualenv can put the
+    caller's packages ahead of the clone's own. Everything .env.example names, every COMPOSE_*
+    and PYTHON* variable and the caller's virtualenv are dropped; the run then sets its own.
     """
     example = directory / ".env.example"
     named = (set(setup.read_env(example)) if example.exists() else set()) | {"WEB_PORT"}
@@ -80,8 +81,8 @@ def clean_environ(base: dict[str, str], directory: Path) -> dict[str, str]:
         key: value
         for key, value in base.items()
         if key not in named
-        and not key.startswith(("COMPOSE_", "VITE_", "IMPLICITY_"))
-        and key != "VIRTUAL_ENV"
+        and not key.startswith(("COMPOSE_", "VITE_", "IMPLICITY_", "PYTHON"))
+        and key not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_PYTHON")
     }
 
 

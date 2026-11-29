@@ -18,15 +18,13 @@ def test_health_isolated_from_integrations_in_a_cold_process(tmp_path):
         connection.execute(
             "INSERT INTO message_specs VALUES ('expired', NULL, '{}', '2000-01-01')"
         )
-    snapshot = (
-        tmp_path / "backups" / database.name / f"{date.today().isoformat()}.db"
-    )
+    snapshot = tmp_path / "backups" / database.name / f"{date.today().isoformat()}.db"
     env = {
         **os.environ,
         "DATABASE_URL": f"sqlite:///{database}",
         "T14_SNAPSHOT_PATH": str(snapshot),
     }
-    script = '''
+    script = """
 import asyncio
 import importlib
 import json
@@ -124,7 +122,7 @@ assert attempts == [], f"integration attempts: {attempts}"
 assert "implicity_api.mcp" not in sys.modules, "health loaded the MCP server"
 assert "implicity_contracts.generated" not in sys.modules, "health loaded contracts"
 assert "sqlalchemy.orm" not in sys.modules, "startup cleanup loaded the ORM"
-'''
+"""
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=ROOT,

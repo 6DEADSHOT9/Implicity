@@ -1289,3 +1289,30 @@ def test_acceptance_routes_to_the_ports_the_running_stack_published_not_a_later_
             acceptance.resolve_endpoints(stack, values, {"WEB_PORT": ("sleeper", 81)})
     finally:
         stack.compose("down", "--volumes", "--remove-orphans", check=False)
+
+
+def test_the_clone_never_inherits_the_callers_python_environment(tmp_path):
+    # An exported PYTHONPATH can put another jsonschema ahead of the clone's own, and
+    # setup then fails importing Draft202012Validator. The clone must not see it.
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "jsonschema.py").write_text(
+        "# an old release without Draft202012Validator\n"
+    )
+    (tmp_path / "stack-parent").mkdir()
+    stack = retained(tmp_path / "stack-parent")
+    program = "from jsonschema import Draft202012Validator"
+    ambient = {"PATH": os.environ["PATH"], "PYTHONPATH": str(old)}
+    leaked = subprocess.run(
+        [sys.executable, "-c", program], env=ambient, capture_output=True, text=True
+    )
+    assert leaked.returncode != 0 and "Draft202012Validator" in leaked.stderr
+    for name in ("PYTHONPATH", "PYTHONHOME", "UV_PROJECT_ENVIRONMENT", "UV_PYTHON"):
+        assert name not in acceptance.clean_environ(
+            {**ambient, name: "x"}, stack.directory
+        )
+    clean = acceptance.clean_environ(ambient, stack.directory)
+    ok = subprocess.run(
+        [sys.executable, "-c", program], env=clean, capture_output=True, text=True
+    )
+    assert ok.returncode == 0, ok.stderr
