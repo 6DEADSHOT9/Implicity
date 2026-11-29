@@ -7,10 +7,13 @@ The run reads back the events a real browser sent and checks them against the co
 import json
 import re
 import time
+import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable
 
 from implicity_contracts.codec import SCHEMA
+from implicity_engine.evidence import load_feature
 from jsonschema import Draft202012Validator, FormatChecker
 
 from implicity_api.modules.event_source import posthog
@@ -22,6 +25,11 @@ EVENT = Draft202012Validator(
 )
 # The store adds these to what the browser sent; the contract describes the rest.
 ADDED_BY_STORE = {"distinct_id", "token"}
+# Documented store metadata: the only `$` properties allowed, each in its own shape.
+STORE_METADATA = {
+    "$ip": re.compile(r"[0-9a-fA-F:.]{3,45}"),
+    "$sent_at": re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z"),
+}
 
 QUERY_SCOPES = ["query:read"]
 ACCOUNT = """
@@ -39,10 +47,24 @@ from posthog.models.utils import (
     generate_random_token_personal, hash_key_value, mask_key_value)
 
 key = generate_random_token_personal()
-made = PersonalAPIKey.objects.create(user=user, team=team, label=%r, scopes=%r,
+PersonalAPIKey.objects.create(user=user, team=team, label=%r, scopes=%r,
     secure_value=hash_key_value(key), mask_value=mask_key_value(key))
 print("ACCEPTANCE_KEY=" + key)
-print("ACCEPTANCE_KEY_ID=" + str(made.id))
+"""
+# A run's query key: named for the run before it exists, so it can be removed if its
+# output is lost, limited to one project and to reading, and it expires.
+MINT_QUERY_KEY = """
+from datetime import timedelta
+from django.utils import timezone
+from posthog.models.personal_api_key import PersonalAPIKey
+from posthog.models.utils import (
+    generate_random_token_personal, hash_key_value, mask_key_value)
+
+key = generate_random_token_personal()
+PersonalAPIKey.objects.create(user=user, label=%r, scopes=%r, scoped_teams=[team.id],
+    expires_at=timezone.now() + timedelta(hours=1),
+    secure_value=hash_key_value(key), mask_value=mask_key_value(key))
+print("ACCEPTANCE_KEY=" + key)
 """
 EXISTING_ACCOUNT = """
 from posthog.models import Team
@@ -50,16 +72,15 @@ from posthog.models import Team
 team = Team.objects.get(id=%d)
 user = team.organization.members.first()
 """
-LIST_KEYS = """
-from posthog.models.personal_api_key import PersonalAPIKey
-
-ids = sorted(str(i) for i in PersonalAPIKey.objects.values_list("id", flat=True))
-print("ACCEPTANCE_KEYS=" + ",".join(ids))
-"""
 DELETE_KEY = """
 from posthog.models.personal_api_key import PersonalAPIKey
 
-PersonalAPIKey.objects.filter(id=%r).delete()
+PersonalAPIKey.objects.filter(label=%r).delete()
+"""
+COUNT_KEY = """
+from posthog.models.personal_api_key import PersonalAPIKey
+
+print("ACCEPTANCE_LEFT=" + str(PersonalAPIKey.objects.filter(label=%r).count()))
 """
 SETUP_SCOPES = [
     "project:read", "project:write", "endpoint:read", "endpoint:write",
@@ -88,35 +109,49 @@ def new_account_with_key(compose: Compose, scopes: list[str]) -> dict:
     return {"POSTHOG_PERSONAL_API_KEY": re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]}
 
 
-def key_ids(compose: Compose) -> list[str]:
-    out = _shell(compose, LIST_KEYS)
-    return [i for i in re.search(r"ACCEPTANCE_KEYS=(\S*)", out)[1].split(",") if i]
+def managed_queries(values: dict[str, str], features: Path) -> dict[str, object]:
+    """The saved queries setup registered, by name, as the event store holds them."""
+    client = posthog.PostHog(
+        f"http://127.0.0.1:{values.get('POSTHOG_PORT', '18000')}",
+        values["POSTHOG_PERSONAL_API_KEY"],
+    )
+    project = int(values["POSTHOG_PROJECT_ID"])
+    names = [load_feature(path).id for path in sorted(features.glob("*.yaml"))]
+    saved = {
+        name: client.get_endpoint(project, name)
+        for name in [*names, posthog.SESSION_SUMMARIES]
+    }
+    return {name: (found or {}).get("query") for name, found in saved.items()}
 
 
 @contextmanager
 def scoped_query_client(compose: Compose, values: dict[str, str]):
     """A client holding a key that can only query, made now and deleted on the way out.
 
-    On any stack, one this run made or a reused one: the key is created for the run and
-    deleted before it ends, whether the block passes, fails or raises. The stack must
-    end with exactly the keys it started with, and a leftover key is an error.
+    The key is named for this run before it is made, limited to the project and to
+    reading, and expires after an hour. It is removed whether the block passes, fails or
+    raises, and
+    whether or not minting returned anything. Only this run's own key is looked for, so
+    runs that overlap never see each other's.
     """
     project = int(values["POSTHOG_PROJECT_ID"])
-    before = key_ids(compose)
-    out = _shell(
-        compose,
-        EXISTING_ACCOUNT % project + MINT_KEY % ("Acceptance query", QUERY_SCOPES),
-    )
-    key = re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
-    made = re.search(r"ACCEPTANCE_KEY_ID=(\S+)", out)[1]
+    label = f"Acceptance query {uuid.uuid4()}"
     base = f"http://127.0.0.1:{values.get('POSTHOG_PORT', '18000')}"
     try:
-        yield posthog.PostHog(base, key), project
+        out = _shell(
+            compose,
+            EXISTING_ACCOUNT % project + MINT_QUERY_KEY % (label, QUERY_SCOPES),
+        )
+        found = re.search(r"ACCEPTANCE_KEY=(\S+)", out)
+        if not found:
+            raise RuntimeError("the event store did not return the query key")
+        yield posthog.PostHog(base, found[1]), project
     finally:
-        _shell(compose, DELETE_KEY % made)
-        if key_ids(compose) != before:
+        _shell(compose, DELETE_KEY % label)
+        left = re.search(r"ACCEPTANCE_LEFT=(\d+)", _shell(compose, COUNT_KEY % label))
+        if left is None or int(left[1]):
             raise RuntimeError(
-                "the acceptance query key was not removed from the stack"
+                "the acceptance query key was not removed from the store"
             )
 
 
@@ -147,7 +182,8 @@ def stored_events(
 
 def expected_events(completed_reply: bool) -> list[str]:
     names = ["session_started", "conversation_started", "message_sent"]
-    return names + ["answer_shown"] * completed_reply
+    # A completed answer's turn ends at the next action, which sends the summary.
+    return names + ["answer_shown", "turn_summary"] * completed_reply
 
 
 def problems(
@@ -175,12 +211,20 @@ def problems(
         for error in EVENT.iter_errors(body):
             where = ".".join(map(str, error.path)) or "(event)"
             found.append(f"{event}: {where}: {error.message[:160]}")
-        text = repr(body)
+        for key, value in sent.items():
+            if not key.startswith("$"):
+                continue
+            shape = STORE_METADATA.get(key)
+            if shape is None:
+                found.append(f"{event}: unexpected store property {key}")
+            elif not isinstance(value, str) or not shape.fullmatch(value):
+                found.append(f"{event}: store property {key} is not shaped like one")
+        text = repr(sent)
         found += [f"{event} holds {word!r}" for word in typed if word in text]
     seen = {
         (item["event"], item["properties"].get("conversation_id")) for item in events
     }
-    for name in expected_events(completed_reply):
+    for name in dict.fromkeys(expected_events(completed_reply)):
         own = (name, conversation_id) in seen
         if name == "session_started":
             own = any(item["event"] == name for item in events)

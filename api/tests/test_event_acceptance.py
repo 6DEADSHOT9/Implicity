@@ -14,6 +14,13 @@ SESSION = SAMPLE["session_started"]["session_id"]
 TYPED = ["zebra-quartz-7741"]
 
 
+TYPING = {"composing_time": 1.2, "mean_key_gap": 0.1, "key_gap_spread": 0.0}
+TYPING |= {"burst_count": 1, "pause_count": 0, "backspace_rate": 0}
+READING = {"time_on_answer": 2.5, "furthest_point": 1, "scroll_backs": 0}
+READING |= {"time_before_next_action": 3.1}
+POINTER = {"distance_travelled": 10, "hesitations": 0, "misses_on_small_targets": 0}
+
+
 def flow(*, reply=False):
     """Events a real browser stored for one chat, taken from a real run."""
     events = []
@@ -28,6 +35,12 @@ def flow(*, reply=False):
         shown |= {"has_reasoning": False}
         shown.pop("attachment_count")
         events.append({"event": "answer_shown", "properties": shown})
+        summary = copy.deepcopy(SAMPLE["message_sent"])
+        for gone in ("attachment_count", "length_bucket"):
+            summary.pop(gone)
+        summary |= {"name": "turn_summary", "typing": TYPING, "reading": READING}
+        summary |= {"pointer": POINTER}
+        events.append({"event": "turn_summary", "properties": summary})
     return events
 
 
@@ -43,7 +56,43 @@ def test_a_real_flow_passes_with_and_without_a_completed_reply():
 
 
 def test_a_completed_reply_must_be_followed_by_its_answer_shown_event():
-    assert check(flow(), reply=True) == ["missing answer_shown for this run's own chat"]
+    assert check(flow(), reply=True) == [
+        "missing answer_shown for this run's own chat",
+        "missing turn_summary for this run's own chat",
+    ]
+
+
+def test_a_completed_turn_without_its_own_summary_fails():
+    events = [e for e in flow(reply=True) if e["event"] != "turn_summary"]
+    assert check(events, reply=True) == ["missing turn_summary for this run's own chat"]
+    other = flow(reply=True)
+    other[-1]["properties"]["conversation_id"] = "269f5216-50cf-4492-ba8f-5e839c8264fc"
+    assert check(other, reply=True) == ["missing turn_summary for this run's own chat"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"$review_filename": "walrus-ledger.txt"},  # a file name under a $ property
+        {"$review_key": "a"},  # a raw key
+        {"$set": {"text": "Remember zebra-quartz-7741"}},  # typed text, nested
+    ],
+)
+def test_a_dollar_property_is_not_a_hiding_place(extra):
+    events = flow()
+    events[2]["properties"].update(extra)
+    found = check(events)
+    assert found and any("store property" in line or "holds" in line for line in found)
+
+
+def test_only_the_documented_store_metadata_passes_and_it_must_look_right():
+    assert check(flow()) == []  # $ip and $sent_at, as the store adds them
+    events = flow()
+    events[2]["properties"]["$ip"] = "zebra-quartz-7741"
+    assert any("$ip" in line for line in check(events))
+    events = flow()
+    events[2]["properties"]["$sent_at"] = "not a time"
+    assert any("$sent_at" in line for line in check(events))
 
 
 def test_another_chats_events_do_not_stand_in_for_this_ones():
@@ -137,21 +186,25 @@ def test_waiting_ends_at_once_on_a_contract_break_and_at_the_deadline_when_missi
 class Shell:
     """The event store's own Python shell, reduced to the personal keys it holds."""
 
-    def __init__(self, keys=("k0", "k1"), delete_works=True):
-        self.keys, self.scopes, self.delete_works = list(keys), [], delete_works
-        self.counter = 0
+    def __init__(self, keys=("k0", "k1"), delete_works=True, fail_after_create=False,
+                 lose_output=False):  # fmt: skip
+        self.keys = list(keys)  # (label) for each key
+        self.scripts, self.delete_works = [], delete_works
+        self.fail_after_create, self.lose_output = fail_after_create, lose_output
 
     def __call__(self, *args, input=""):
+        self.scripts.append(input)
+        label = re.search(r"label='(.*?)'", input)
         if "objects.create" in input:
-            self.counter += 1
-            self.keys.append(f"made{self.counter}")
-            self.scopes.append(
-                re.search(r"scopes=(\[.*?\])", input.replace("\n", " "))[1]
-            )
-            return f"ACCEPTANCE_KEY=phx_secret\nACCEPTANCE_KEY_ID=made{self.counter}\n"
-        if "objects.filter" in input:
+            self.keys.append(label[1])
+            if self.fail_after_create:
+                raise RuntimeError("the shell died after writing the key")
+            return "" if self.lose_output else "ACCEPTANCE_KEY=phx_secret\n"
+        if "ACCEPTANCE_LEFT" in input:
+            return f"ACCEPTANCE_LEFT={self.keys.count(label[1])}\n"
+        if "objects.filter(label" in input:
             if self.delete_works:
-                self.keys.remove(re.search(r"id='(.*?)'", input)[1])
+                self.keys = [k for k in self.keys if k != label[1]]
             return ""
         return "ACCEPTANCE_KEYS=" + ",".join(sorted(self.keys)) + "\n"
 
@@ -162,10 +215,19 @@ VALUES = {"POSTHOG_PROJECT_ID": "7", "POSTHOG_PORT": "18999"}
 def test_a_query_only_key_is_made_for_the_run_and_deleted_after_it_passes():
     shell = Shell()
     with acceptance.scoped_query_client(shell, VALUES) as (client, project):
-        assert shell.keys == ["k0", "k1", "made1"]
+        assert len(shell.keys) == 3 and shell.keys[-1].startswith("Acceptance query ")
         assert project == 7 and client.base_url == "http://127.0.0.1:18999"
     assert shell.keys == ["k0", "k1"]
-    assert shell.scopes == ["['query:read']"]
+
+
+def test_the_key_expires_and_is_scoped_to_the_project_and_to_querying():
+    shell = Shell()
+    with acceptance.scoped_query_client(shell, VALUES):
+        pass
+    mint = next(s for s in shell.scripts if "objects.create" in s)
+    assert "scopes=['query:read']" in mint
+    assert "scoped_teams=[team.id]" in mint
+    assert "expires_at=" in mint and "timedelta" in mint
 
 
 def test_the_key_is_deleted_when_the_run_fails():
@@ -176,8 +238,28 @@ def test_the_key_is_deleted_when_the_run_fails():
     assert shell.keys == ["k0", "k1"]
 
 
+@pytest.mark.parametrize("failure", ["fail_after_create", "lose_output"])
+def test_a_mint_that_fails_or_loses_its_output_still_leaves_no_key(failure):
+    shell = Shell(**{failure: True})
+    with pytest.raises((RuntimeError, TypeError)):
+        with acceptance.scoped_query_client(shell, VALUES):
+            pass
+    assert shell.keys == ["k0", "k1"]
+
+
 def test_a_key_that_cannot_be_deleted_is_an_error_not_a_silent_leftover():
     shell = Shell(delete_works=False)
     with pytest.raises(RuntimeError, match="was not removed"):
         with acceptance.scoped_query_client(shell, VALUES):
             pass
+
+
+def test_overlapping_runs_each_remove_only_their_own_key_without_false_leaks():
+    shell = Shell()
+    with acceptance.scoped_query_client(shell, VALUES):
+        with acceptance.scoped_query_client(shell, VALUES):
+            assert len(shell.keys) == 4
+        assert (
+            len(shell.keys) == 3
+        )  # the inner run left, the outer run's key is still there
+    assert shell.keys == ["k0", "k1"]

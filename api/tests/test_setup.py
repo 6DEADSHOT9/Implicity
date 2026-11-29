@@ -811,6 +811,7 @@ class FakeHermes:
         self.restarts = 0
         self.fail_restart = False
         self.listing_tools = "all"
+        self.describe = "Validate and save one message spec"
 
     def _get(self, key):
         node = self.config
@@ -870,7 +871,9 @@ class FakeHermes:
             entry = self._get("mcp_servers.implicity") or {}
             if entry.get("url") != self.URL:
                 raise subprocess.CalledProcessError(1, args)
-            return "✓ Tools discovered\n" + "".join(f"  {t}  x\n" for t in self.tools)
+            lines = "".join(f"    {t:<30} {self.describe}\n" for t in self.tools)
+            found = f"  ✓ Tools discovered: {len(self.tools)}"
+            return f"  ✓ Connected (7ms)\n{found}\n\n{lines}"
         raise AssertionError(command)
 
 
@@ -957,3 +960,25 @@ def test_setting_the_provider_clears_the_endpoint_so_unsetting_it_after_is_fine(
     assert "base_url" in fake_hermes.config["model"]
     assert setup._configure_hermes() == "openai-codex"
     assert fake_hermes.config["model"] == {"provider": "openai-codex"}
+
+
+def test_a_tool_named_for_render_cannot_stand_in_for_render(
+    fake_hermes,
+):
+    fake_hermes.tools = ["catalogue", "render_plan"]
+    with pytest.raises(RuntimeError, match="render"):
+        setup._configure_hermes()
+
+
+def test_a_description_that_mentions_render_does_not_count_either(fake_hermes):
+    fake_hermes.tools = ["catalogue", "plan"]
+    fake_hermes.describe = "Render a plan and the catalogue of render targets"
+    with pytest.raises(RuntimeError, match="render"):
+        setup._configure_hermes()
+
+
+def test_the_gateway_check_looks_at_the_gateways_own_process_not_pid_1():
+    command = " ".join(setup._gateway_stale_command())
+    assert "writer_pid" in command and '-nt "/proc/$pid"' in command
+    assert "/proc/1 " not in command and "Authorization" in command
+    assert "ACCESS" not in command  # no credential value is written into the command

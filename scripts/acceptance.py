@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -107,6 +108,25 @@ class Stack:
             "--profile", "development", *args,
         ]  # fmt: skip
 
+    def command(self, *args: str) -> str:
+        """A shell-ready Compose command for this stack, to print for a person to paste."""
+        return shlex.join(self._compose_args(*args))
+
+    def resume_command(self) -> str:
+        return f"cd {shlex.quote(str(self.directory))} && make acceptance-stack"
+
+    def sign_in_message(self) -> str:
+        provider = setup.hermes_model()["provider"]
+        # The same pinned project, file and dotenv as every other command here.
+        sign_in = self.command(
+            "exec", "hermes", "hermes", "auth", "add", provider, "--type", "oauth"
+        )
+        return (
+            "Hermes is signed out, and only the owner can sign in. In a terminal run\n"
+            f"{sign_in}\n"
+            f"finish the sign-in in the browser, then run\n{self.resume_command()}"
+        )
+
     def compose(self, *args: str, **kwargs) -> subprocess.CompletedProcess:
         kwargs.setdefault("check", True)
         return subprocess.run(
@@ -150,20 +170,37 @@ class Stack:
         detail = f"{len(expected) - len(bad)}/{len(expected)} services healthy"
         return not bad, detail + (f"; not healthy: {bad}" if bad else "")
 
+    def started_at(self, ids: list[str]) -> dict[str, str]:
+        """When each container last started: a restart keeps the id and changes this."""
+        out = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Id}} {{.State.StartedAt}}", *ids],
+            capture_output=True, text=True, check=True,
+        ).stdout  # fmt: skip
+        return dict(line.split(" ", 1) for line in out.splitlines() if line)
+
+    def registered_queries(self) -> dict:
+        """The event store's saved queries, as setup registered them."""
+        values = parse_env((self.directory / ".env").read_text())
+        return events.managed_queries(values, self.directory / "contracts" / "features")
+
     def snapshot(self) -> dict:
-        """What a repeated setup must leave exactly as it was."""
+        """What a repeated setup must leave exactly as it was; unreadable state is an error."""
         ids = self.compose("ps", "-q", capture_output=True).stdout.split()
         migration = self.compose(
             "exec", "-T", "api-development", "uv", "run", "--locked", "alembic",
             "-c", "api/alembic.ini", "current", capture_output=True, check=False,
         )  # fmt: skip
+        lines = migration.stdout.strip().splitlines()
+        if migration.returncode or not lines:
+            raise RuntimeError("could not read the migration state")
         return {
             "containers": sorted(ids),
+            "started": self.started_at(ids),
             "env": hashlib.sha256((self.directory / ".env").read_bytes()).hexdigest(),
             "model": self.hermes("config", "get", "model", "--json").stdout,
             "tools": self.hermes("config", "get", "mcp_servers", "--json").stdout,
-            "migration": migration.stdout.strip().splitlines()[-1:]
-            or [migration.returncode],
+            "migration": lines[-1],
+            "feature queries": self.registered_queries(),
         }
 
     def existing(self) -> list[str]:
@@ -212,14 +249,45 @@ class Stack:
             )
 
     def teardown(self) -> str:
-        """Remove this run's own resources, and only after checking they are its own."""
+        """Remove this run's own resources, after checking they are its own and that all went."""
         ok, why = self.owned()
         if not ok:
             return f"left in place, not this run's: {why}"
-        self.compose(
+        done = self.compose(
             "down", "--volumes", "--remove-orphans", "--rmi", "local", check=False
         )
+        if done.returncode:
+            return (
+                f"teardown failed (compose exited {done.returncode}); resources remain"
+            )
+        if left := self.existing():
+            return f"teardown left resources behind: {left}"
         return "removed"
+
+
+def finish(stack: Stack, clone: Path, outcome: str) -> str:
+    """Delete the clone only when its stack is gone; a stack still there keeps its directory."""
+    if outcome == "removed":
+        shutil.rmtree(clone, ignore_errors=True)
+    return outcome
+
+
+def resolve_project(directory: Path, environ) -> str:
+    """The Compose project a directory's stack runs as.
+
+    The directory's own .env records it for a retained clone, and beats anything exported,
+    so a stray COMPOSE_PROJECT_NAME can never point this at another project.
+    """
+    recorded = (
+        parse_env((directory / ".env").read_text())
+        if (directory / ".env").exists()
+        else {}
+    )
+    return (
+        recorded.get("COMPOSE_PROJECT_NAME")
+        or environ.get("COMPOSE_PROJECT_NAME")
+        or "implicity-6deadshot9-local"
+    )
 
 
 def sse_parts(stream) -> list[dict]:
@@ -236,32 +304,54 @@ def answer_text(parts: list[dict]) -> str:
     return "".join(part["delta"] for part in parts if part["type"] == "text-delta")
 
 
-def spec_id(value, depth=0):
-    """The id `render` returned, wherever Hermes wrapped it (as the chat relay reads it)."""
-    if depth > 5:
-        return None
-    if isinstance(value, dict):
-        if isinstance(value.get("id"), str) and value["id"]:
-            return value["id"]
-        value = [
-            value[key]
-            for key in ("result", "text", "content", "output")
-            if key in value
-        ]
-    if isinstance(value, list):
-        return next(
-            (found for item in value if (found := spec_id(item, depth + 1))), None
-        )
+UUID_FORM = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+
+
+def results_in(value, depth=0) -> list[dict]:
+    """The JSON objects inside what Hermes handed back for a tool, however it wrapped them."""
+    if depth > 12:
+        return []
     if isinstance(value, str):
         try:
-            return spec_id(json.loads(value), depth + 1)
+            return results_in(json.loads(value), depth + 1)
         except json.JSONDecodeError:
-            return None
-    return None
+            return []
+    if isinstance(value, list):
+        return [found for item in value for found in results_in(item, depth + 1)]
+    if not isinstance(value, dict):
+        return []
+    inner = [
+        value[key] for key in ("result", "text", "content", "output") if key in value
+    ]
+    return [value, *results_in(inner, depth + 1)]
+
+
+def spec_id(value):
+    """The id of a Render that succeeded: no error anywhere in its result, and the app's UUID form."""
+    found = results_in(value)
+    if any(item.get("error") for item in found):
+        return None
+    return next(
+        (
+            i["id"]
+            for i in found
+            if isinstance(i.get("id"), str) and UUID_FORM.fullmatch(i["id"])
+        ),
+        None,
+    )
+
+
+def catalogue_succeeded(value) -> bool:
+    found = results_in(value)
+    return not any(item.get("error") for item in found) and any(
+        "registry_version" in item and "components" in item for item in found
+    )
 
 
 def render_result(parts: list[dict]) -> tuple[str | None, str]:
-    """The spec id of the turn's Render call, or None and the reason there is none."""
+    """The spec id of the turn's successful Render call, or None and the reason there is none."""
     called = {
         p["toolCallId"]: p.get("toolName")
         for p in parts
@@ -277,17 +367,22 @@ def render_result(parts: list[dict]) -> tuple[str | None, str]:
         if (found := spec_id(p["output"]))
     ]
     if not ids:
-        return None, "Render ran but returned no spec id"
+        return (
+            None,
+            "Render returned no valid spec id (an error, or not the app's UUID)",
+        )
     render_started = min(
         i for i, p in enumerate(parts)
         if p["type"] == "tool-input-available" and p["toolCallId"] in renders
     )  # fmt: skip
     catalogue_done = [
         i for i, p in enumerate(parts)
-        if p["type"] == "tool-output-available" and called.get(p["toolCallId"]) == CATALOGUE
+        if p["type"] == "tool-output-available"
+        and called.get(p["toolCallId"]) == CATALOGUE
+        and catalogue_succeeded(p["output"])
     ]  # fmt: skip
     if not catalogue_done or min(catalogue_done) > render_started:
-        return None, "Catalogue did not finish before Render was called"
+        return None, "Catalogue did not finish successfully before Render was called"
     return ids[-1], ""
 
 
@@ -331,15 +426,14 @@ def hermes_state(stack: Stack) -> tuple[str, str]:
     return "error", "Hermes reported a sign-in status that was not recognised"
 
 
-def check_chat(directory: Path, web: str, state) -> tuple[str, str]:
+def check_chat(directory: Path, web: str, state, sign_in: str = "") -> tuple[str, str]:
     """Check 2: a chat works end to end through Hermes on the Codex subscription."""
     status, why = state()
     if status == "signed-out":
-        command = setup.hermes_sign_in_command(setup.hermes_model()["provider"])
-        return HUMAN, (
-            "Hermes is signed out, and only the owner can sign in. In a terminal run\n"
-            f"cd {directory} && {command}\n"
-            "finish the sign-in in the browser, then run make acceptance-stack there."
+        return (
+            HUMAN,
+            sign_in
+            or "Hermes is signed out; sign it in, then run make acceptance-stack.",
         )
     if status != "ok":
         return FAIL, why
@@ -366,6 +460,8 @@ def check_chat(directory: Path, web: str, state) -> tuple[str, str]:
             return FAIL, problem
         if "pong" not in answer_text(parts).lower():
             return FAIL, f"the answer was {answer_text(parts)!r}, not PONG"
+        with http("GET", f"{web}/api/conversations/{conversation}") as response:
+            before = {m.get("id") for m in json.load(response)["messages"]}
         parts = turn(conversation, RENDER_PROMPT)
         if problem := incomplete(parts):
             return FAIL, problem
@@ -376,11 +472,13 @@ def check_chat(directory: Path, web: str, state) -> tuple[str, str]:
             messages = json.load(response)["messages"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         return FAIL, f"the chat API failed: {type(error).__name__}: {error}"
-    last = messages[-1] if messages else {}
+    # The answer to this turn is a message that was not there before it.
+    mine = [m for m in messages if m.get("id") not in before]
+    last = mine[-1] if mine else {}
     if last.get("role") != "assistant" or last.get("message_spec_id") != found:
         return FAIL, (
-            f"Render returned spec {found}, but the stored assistant message carries "
-            f"{last.get('message_spec_id')!r}"
+            f"Render returned spec {found}, but the stored assistant message of this turn "
+            f"carries {last.get('message_spec_id')!r}"
         )
     return (
         PASS,
@@ -491,11 +589,17 @@ def check_setup(stack, bootstrap) -> tuple[str, str]:
     second, detail = run("run after the key", {"sign-in-needed": 2, "complete": 0})
     if not second:
         return FAIL, detail
-    before = stack.snapshot()
+    try:
+        before = stack.snapshot()
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        return FAIL, f"could not observe the stack after the second run: {error}"
     third, detail = run("repeat run", {second: 2 if second == "sign-in-needed" else 0})
     if not third:
         return FAIL, detail
-    after = stack.snapshot()
+    try:
+        after = stack.snapshot()
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        return FAIL, f"could not observe the stack after the repeat run: {error}"
     if before != after:
         changed = sorted(key for key in before if before[key] != after[key])
         return FAIL, f"a repeat run changed {changed}"
@@ -554,16 +658,18 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
         )
         if keep or any(status == HUMAN for status, _ in results.values()):
             print(
-                "The stack is left running, for the sign-in. `make down` in that directory stops it\n"
-                "and keeps its data. To remove it all, run\n"
-                f"cd {clone} && docker compose down --volumes --remove-orphans\n"
+                "The stack is left running, for the sign-in. To stop it and keep its data, run\n"
+                f"{stack.command('down', '--remove-orphans')}\n"
+                "To remove it all, run\n"
+                f"{stack.command('down', '--volumes', '--remove-orphans')}\n"
                 "and then delete the directory."
             )
         else:
-            outcome = stack.teardown()
+            outcome = finish(stack, clone, stack.teardown())
             print(f"Teardown: {outcome}")
-            if outcome == "removed":
-                shutil.rmtree(clone, ignore_errors=True)
+            if outcome != "removed":
+                print(f"The clone is kept at {clone}. Remove the stack with\n"
+                      f"{stack.command('down', '--volumes', '--remove-orphans')}")  # fmt: skip
 
 
 def report(results: dict[str, tuple[str, str]]) -> int:
@@ -584,13 +690,15 @@ def main() -> int:
     arguments = parser.parse_args()
     if arguments.mode == "stack":
         values = parse_env((ROOT / ".env").read_text())
-        project = (
-            os.environ.get("COMPOSE_PROJECT_NAME")
-            or values.get("COMPOSE_PROJECT_NAME")
-            or "implicity-6deadshot9-local"
-        )
+        stack = Stack(ROOT, resolve_project(ROOT, os.environ))
+        ok, why = stack.owned()
+        if not ok:
+            print(
+                f"Refusing to act on another directory's stack: {why}", file=sys.stderr
+            )
+            return 1
         values.setdefault("WEB_PORT", "5173")
-        return report(stack_checks(Stack(ROOT, project), values))
+        return report(stack_checks(stack, values))
     return report(fresh(arguments.keep))
 
 

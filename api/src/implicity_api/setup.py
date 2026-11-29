@@ -366,16 +366,38 @@ def _hermes_unset(key: str) -> None:
             raise
 
 
-def _hermes_config_is_newer_than_gateway() -> bool:
-    """A change saved but never loaded, say by a setup that was interrupted."""
-    return (
-        subprocess.run(
-            [*HERMES, "exec", "-T", "hermes", "sh", "-c"]
-            + ["test /opt/data/config.yaml -nt /proc/1"],
-            check=False,
-        ).returncode
-        == 0
+def discovered_tools(output: str) -> set[str]:
+    """The exact tool names `hermes mcp test` lists, one per line after its header."""
+    after = output.partition("Tools discovered")[2]
+    return {
+        match[1]
+        for line in after.splitlines()[1:]
+        if (match := re.match(r"\s{2,}([A-Za-z0-9_.:-]+)(?:\s{2,}|$)", line))
+    }
+
+
+def _gateway_stale_command() -> list[str]:
+    """Whether config.yaml is newer than the gateway process that serves chats.
+
+    The process is the one the gateway reports as its own (writer_pid), not PID 1. The
+    key is read inside the container, so no credential is on this command line.
+    """
+    script = (
+        'pid=$(curl -fsS -H "Authorization: Bearer $API_SERVER_KEY" '
+        "http://127.0.0.1:8642/health/detailed "
+        "| grep -o '\"writer_pid\": *[0-9]*' | grep -o '[0-9]*$') || exit 2; "
+        'test -n "$pid" || exit 2; '
+        'test /opt/data/config.yaml -nt "/proc/$pid"'
     )
+    return [*HERMES, "exec", "-T", "hermes", "sh", "-c", script]
+
+
+def _hermes_config_is_newer_than_gateway() -> bool:
+    """A change saved but never loaded, say by a setup that was interrupted.
+
+    If the gateway's process cannot be found, treat it as not loaded.
+    """
+    return subprocess.run(_gateway_stale_command(), check=False).returncode != 1
 
 
 def _configure_hermes() -> str:
@@ -430,7 +452,7 @@ def _configure_hermes() -> str:
         raise RuntimeError(
             f"Hermes cannot reach Implicity's tool server at {MCP_URL}"
         ) from error
-    missing = [tool for tool in ("catalogue", "render") if tool not in tested]
+    missing = [t for t in ("catalogue", "render") if t not in discovered_tools(tested)]
     if missing:
         raise RuntimeError(f"Hermes did not discover the tool(s): {', '.join(missing)}")
     print(f"Hermes: set to {wanted['provider']}; tools catalogue and render discovered")

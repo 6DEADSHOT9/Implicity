@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import threading
 import uuid
@@ -22,17 +23,35 @@ def part(kind, **fields):
     return {"type": kind, **fields}
 
 
-def good_render_turn(output=None, render=RENDER, catalogue_first=True):
-    output = {"id": "spec_1"} if output is None else output
-    catalogue = [
+SPEC = "33d9b476-8ea3-4583-8105-2ea31731e37d"
+
+
+def wrapped(inner):
+    """How Hermes hands a tool result back: text holding JSON holding the tool JSON."""
+    return [{"type": "input_text", "text": json.dumps({"result": json.dumps(inner)})}]
+
+
+CATALOGUE_OK = wrapped({"registry_version": 9, "components": [{"name": "Card"}]})
+RENDER_OK = wrapped({"id": SPEC})
+RENDER_ERROR = [
+    {"type": "input_text", "text": json.dumps({"error": "Invalid message spec: x"})}
+]
+
+
+def good_render_turn(
+    output=None, render=RENDER, catalogue_first=True, catalogue=None, rid="a"
+):
+    output = RENDER_OK if output is None else output
+    catalogue = CATALOGUE_OK if catalogue is None else catalogue
+    first = [
         part("tool-input-available", toolCallId="b", toolName=CATALOGUE),
-        part("tool-output-available", toolCallId="b", output={"components": []}),
+        part("tool-output-available", toolCallId="b", output=catalogue),
     ]
     call = [
-        part("tool-input-available", toolCallId="a", toolName=render),
-        part("tool-output-available", toolCallId="a", output=output),
+        part("tool-input-available", toolCallId=rid, toolName=render),
+        part("tool-output-available", toolCallId=rid, output=output),
     ]
-    steps = catalogue + call if catalogue_first else call + catalogue
+    steps = first + call if catalogue_first else call + first
     return [
         part("start"),
         *steps,
@@ -49,21 +68,57 @@ def sse(parts):
 
 
 def test_render_counts_only_a_completed_catalogue_then_a_render_with_a_spec_id():
-    assert acceptance.render_result(good_render_turn()) == ("spec_1", "")
-    wrapped = {"content": [{"type": "text", "text": '{"id": "spec_1"}'}]}
-    assert acceptance.render_result(good_render_turn(wrapped))[0] == "spec_1"
-    for output in ({}, "Invalid message spec", {"error": "Invalid message spec"}):
-        found, why = acceptance.render_result(good_render_turn(output))
-        assert found is None and "no spec id" in why
+    assert acceptance.render_result(good_render_turn()) == (SPEC, "")
     found, why = acceptance.render_result(good_render_turn(render="mcp__other__render"))
     assert found is None and "never called" in why
     found, why = acceptance.render_result(good_render_turn(catalogue_first=False))
     assert found is None and "Catalogue did not finish" in why
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        {},
+        "Invalid message spec",
+        RENDER_ERROR,
+        wrapped({"id": SPEC, "error": "Invalid message spec"}),  # an error with an id
+        [{"type": "input_text", "text": json.dumps({"error": "x", "id": SPEC})}],
+        wrapped({"id": "bogus"}),  # not the app's UUID
+        wrapped({"id": SPEC.upper()}),
+        wrapped({"id": ""}),
+    ],
+)
+def test_render_fails_unless_it_succeeded_with_a_uuid_spec_id(output):
+    found, why = acceptance.render_result(good_render_turn(output))
+    assert found is None and "no valid spec id" in why
+
+
+def test_a_failed_catalogue_does_not_count_as_having_finished():
+    for failed in (
+        wrapped({"error": "boom"}),
+        [{"type": "input_text", "text": json.dumps({"error": "boom"})}],
+        {},
+    ):
+        found, why = acceptance.render_result(good_render_turn(catalogue=failed))
+        assert found is None and "Catalogue" in why
+
+
+def test_a_tool_that_errored_at_the_stream_level_is_not_a_success():
+    parts = good_render_turn()
+    for p in parts:
+        if p.get("toolCallId") == "a" and p["type"] == "tool-output-available":
+            p["type"] = "tool-output-error"
+            p["errorText"] = "failed"
+    found, why = acceptance.render_result(parts)
+    assert found is None
+
+
+FIRST_TURN = [{"id": "m1", "role": "user"}, {"id": "m2", "role": "assistant"}]
+
+
 def stub_web(turns, stored=None, status=200):
     """A web server that answers like the chat API, one prepared stream per turn."""
-    seen = []
+    seen, reads = [], []
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, body, kind="application/json", code=200):
@@ -85,7 +140,9 @@ def stub_web(turns, stored=None, status=200):
             self.reply(sse(turns[len(seen) - 1]), "text/event-stream")
 
         def do_GET(self):
-            self.reply({"messages": stored if stored is not None else []})
+            reads.append(1)
+            # The first read follows the first turn, the second the Render turn.
+            self.reply({"messages": FIRST_TURN if len(reads) == 1 else stored})
 
         def log_message(self, *args):
             pass
@@ -103,32 +160,56 @@ def run_chat(turns, stored, status=200, state=lambda: ("ok", "")):
         server.shutdown()
 
 
-ATTACHED = [{"role": "user"}, {"role": "assistant", "message_spec_id": "spec_1"}]
+ATTACHED = [
+    *FIRST_TURN,
+    {"id": "m3", "role": "user"},
+    {"id": "m4", "role": "assistant", "message_spec_id": SPEC},
+]
 
 
 def test_chat_check_passes_a_completed_turn_and_a_render_stored_on_the_answer():
     status, detail = run_chat([PONG, good_render_turn()], ATTACHED)
     assert status == "PASS", detail
-    assert "spec_1" in detail
+    assert SPEC in detail
 
 
-@pytest.mark.parametrize(
-    "output", [{}, "Invalid message spec", {"error": "Invalid message spec"}]
-)
-def test_chat_check_fails_a_render_with_no_spec_id(output):
+@pytest.mark.parametrize("output", [RENDER_ERROR, wrapped({"id": "bogus"})])
+def test_chat_check_fails_a_render_with_no_valid_spec_id(output):
     status, detail = run_chat([PONG, good_render_turn(output)], ATTACHED)
-    assert status == "FAIL" and "no spec id" in detail
+    assert status == "FAIL" and "no valid spec id" in detail
+
+
+def test_chat_check_fails_an_error_that_carries_an_id_even_when_the_answer_has_it():
+    error = wrapped({"id": "bogus", "error": "Invalid message spec"})
+    stored = [
+        *FIRST_TURN,
+        {"id": "m4", "role": "assistant", "message_spec_id": "bogus"},
+    ]
+    status, detail = run_chat([PONG, good_render_turn(error)], stored)
+    assert status == "FAIL"
 
 
 def test_chat_check_fails_a_spec_the_stored_answer_does_not_carry():
+    mine = [*FIRST_TURN, {"id": "m3", "role": "user"}]
     for stored in (
-        [{"role": "assistant"}],
-        [{"role": "assistant", "message_spec_id": "spec_2"}],
-        [{"role": "user", "message_spec_id": "spec_1"}],
+        [*mine, {"id": "m4", "role": "assistant"}],
+        [*mine, {"id": "m4", "role": "assistant", "message_spec_id": "other"}],
+        [*mine, {"id": "m4", "role": "user", "message_spec_id": SPEC}],
         [],
     ):
         status, detail = run_chat([PONG, good_render_turn()], stored)
         assert status == "FAIL" and "stored assistant message" in detail
+
+
+def test_chat_check_needs_the_answer_to_be_a_new_message_of_this_turn():
+    # The spec is on an assistant message that was already there before the Render turn.
+    old = [
+        {"id": "m1", "role": "user"},
+        {"id": "m2", "role": "assistant", "message_spec_id": SPEC},
+    ]
+    stored = [*old, {"id": "m3", "role": "user"}, {"id": "m4", "role": "assistant"}]
+    assert run_chat([PONG, good_render_turn()], stored)[0] == "FAIL"
+    assert run_chat([PONG, good_render_turn()], old)[0] == "FAIL"
 
 
 def test_chat_check_fails_an_incomplete_or_errored_stream():
@@ -157,12 +238,13 @@ def test_chat_check_fails_when_the_api_fails():
 
 def test_chat_check_asks_for_a_sign_in_it_can_print_and_never_fakes_it():
     status, detail = acceptance.check_chat(
-        Path("/stack"), "http://127.0.0.1:1", lambda: ("signed-out", "")
+        Path("/stack"),
+        "http://127.0.0.1:1",
+        lambda: ("signed-out", ""),
+        sign_in="cd /stack && the pinned sign-in command",
     )
     assert status == "NEEDS A PERSON"
-    command = "cd /stack && docker compose exec hermes hermes auth add "
-    command += "openai-codex --type oauth"
-    assert command in detail and "!" not in detail.replace("make", "")
+    assert "cd /stack && the pinned sign-in command" in detail
 
 
 @pytest.mark.parametrize("state", ["wrong-provider", "error"])
@@ -274,6 +356,69 @@ def test_setup_fails_when_a_repeat_run_changes_what_it_manages():
     )
     status, detail = check_setup(stack)[0]
     assert status == "FAIL" and "changed ['tools']" in detail
+
+
+class InspectedStack(acceptance.Stack):
+    """A stack whose observations are scripted, to test what check 1 compares."""
+
+    def __init__(self, tmp_path, **seen):
+        (tmp_path / ".env.example").write_text("")
+        (tmp_path / ".env").write_text("A=1\n")
+        super().__init__(tmp_path, "p", base_env={})
+        self.seen = {
+            "ids": ["c1", "c2"],
+            "started": {"c1": "t1", "c2": "t2"},
+            "migration": (0, "0005 (head)\n"),
+            "queries": {"daily": "SELECT 1"},
+            "model": '{"provider": "openai-codex"}',
+            "tools": '{"implicity": {"url": "u", "enabled": true}}',
+            **seen,
+        }
+
+    def compose(self, *args, **kwargs):
+        out = ""
+        if args[:2] == ("ps", "-q"):
+            out = "\n".join(self.seen["ids"])
+        if "alembic" in args:
+            code, out = self.seen["migration"]
+            return subprocess.CompletedProcess(args, code, out, "")
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    def hermes(self, *args):
+        key = "model" if "model" in args else "tools"
+        return subprocess.CompletedProcess(args, 0, self.seen[key], "")
+
+    def started_at(self, ids):
+        return {i: self.seen["started"][i] for i in ids}
+
+    def registered_queries(self):
+        return self.seen["queries"]
+
+
+def test_a_snapshot_sees_lifecycle_and_the_event_stores_registered_queries(tmp_path):
+    base = InspectedStack(tmp_path).snapshot()
+    assert base == InspectedStack(tmp_path).snapshot()  # a quiet repeat is equal
+    restarted = InspectedStack(tmp_path, started={"c1": "t1", "c2": "t9"})
+    assert restarted.snapshot() != base  # same ids, restarted
+    changed = InspectedStack(tmp_path, queries={"daily": "SELECT 2"}).snapshot()
+    assert changed != base
+    other_tools = InspectedStack(tmp_path, tools="{}").snapshot()
+    assert other_tools != base
+
+
+def test_a_snapshot_that_cannot_read_the_migration_state_is_an_error(tmp_path):
+    with pytest.raises(RuntimeError, match="migration"):
+        InspectedStack(tmp_path, migration=(1, "")).snapshot()
+
+
+class BrokenSnapshot(SetupStack):
+    def snapshot(self):
+        raise RuntimeError("could not read the migration state")
+
+
+def test_check_1_fails_when_the_state_cannot_be_read():
+    status, detail = check_setup(BrokenSnapshot([KEY, SIGN_IN, SIGN_IN]))[0]
+    assert status == "FAIL" and "migration state" in detail
 
 
 def test_the_runner_never_names_the_event_store():
@@ -402,6 +547,12 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
             cwd=b, env=stack.env, capture_output=True, text=True, check=True,
         ).stdout.split()  # fmt: skip
         assert sorted(n[:12] for n in nested) == sorted(listed(own)[0])
+        # The command printed for the retained stack acts on it, from any directory.
+        printed = shlex.split(stack.command("ps", "-q"))
+        out = subprocess.run(
+            printed, cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout.split()
+        assert sorted(n[:12] for n in out) == sorted(listed(own)[0])
         before = listed(unrelated)
         assert stack.teardown() == "removed"
         assert listed(own) == ([], [])
@@ -430,6 +581,65 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
                 capture_output=True,
                 cwd=directory,
             )
+
+
+def retained(tmp_path, name="implicity review", project="implicity-acceptance-1"):
+    directory = tmp_path / name
+    directory.mkdir()
+    (directory / ".env.example").write_text("")
+    (directory / ".env").write_text(f"COMPOSE_PROJECT_NAME={project}\n")
+    return acceptance.Stack(directory, project)
+
+
+def test_follow_up_commands_name_this_stack_and_survive_a_path_with_spaces(tmp_path):
+    stack = retained(tmp_path)
+    argv = shlex.split(stack.command("down", "--volumes", "--remove-orphans"))
+    assert argv[:4] == ["docker", "compose", "-p", "implicity-acceptance-1"]
+    assert argv[argv.index("-f") + 1] == str(stack.directory / "compose.yaml")
+    assert argv[argv.index("--env-file") + 1] == str(stack.directory / ".env")
+    assert argv[-3:] == ["down", "--volumes", "--remove-orphans"]
+    resume = shlex.split(stack.resume_command())
+    assert resume[:2] == ["cd", str(stack.directory)] and resume[2] == "&&"
+    sign_in = stack.sign_in_message()
+    assert "hermes auth add openai-codex --type oauth" in sign_in
+    assert shlex.quote(str(stack.directory)) in sign_in
+
+
+def test_a_retained_clone_acts_on_its_own_recorded_project_not_an_exported_one(
+    tmp_path,
+):
+    stack = retained(tmp_path)
+    exported = {"COMPOSE_PROJECT_NAME": "someone-else", "COMPOSE_FILE": "/x.yaml"}
+    assert acceptance.resolve_project(stack.directory, exported) == (
+        "implicity-acceptance-1"
+    )
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / ".env").write_text("WEB_PORT=1\n")
+    assert acceptance.resolve_project(plain, {}) == "implicity-6deadshot9-local"
+    assert acceptance.resolve_project(plain, exported) == "someone-else"
+
+
+def test_a_failed_teardown_is_not_reported_as_removed_and_the_clone_is_kept(
+    tmp_path, monkeypatch
+):
+    stack = retained(tmp_path)
+    monkeypatch.setattr(stack, "owned", lambda: (True, ""))
+    failed = subprocess.CompletedProcess([], 1, "", "")
+    monkeypatch.setattr(stack, "compose", lambda *a, **k: failed)
+    monkeypatch.setattr(stack, "existing", lambda: [])
+    assert stack.teardown() != "removed"
+    # Compose said yes, but resources of the project are still there.
+    ok = subprocess.CompletedProcess([], 0, "", "")
+    monkeypatch.setattr(stack, "compose", lambda *a, **k: ok)
+    monkeypatch.setattr(stack, "existing", lambda: ["volume-1"])
+    assert stack.teardown() != "removed"
+    monkeypatch.setattr(stack, "existing", lambda: [])
+    assert stack.teardown() == "removed"
+    kept = acceptance.finish(stack, stack.directory, "left in place")
+    assert stack.directory.exists() and kept == "left in place"
+    acceptance.finish(stack, stack.directory, "removed")
+    assert not stack.directory.exists()
 
 
 class StackWithKeys:
@@ -468,7 +678,7 @@ def test_check_4_leaves_the_stack_with_the_keys_it_started_with(
     status, detail = acceptance.check_events(stack, VALUES, "http://127.0.0.1:1")
     assert status == ("PASS" if outcome == "passes" else "FAIL"), detail
     assert stack.shell.keys == ["owners-key"]
-    assert stack.shell.counter == 1
+    assert sum("objects.create" in x for x in stack.shell.scripts) == 1
 
 
 VALUES = {"POSTHOG_PROJECT_ID": "7", "POSTHOG_PORT": "18999"}
