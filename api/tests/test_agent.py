@@ -52,13 +52,15 @@ def _window(percent, *, scope="account", resets_at="2026-12-01T12:00:00+00:00"):
 
 
 @contextmanager
-def _serve_hermes(app):
+def _serve_hermes(app, lifespan="auto"):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
     server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        uvicorn.Config(
+            app, host="127.0.0.1", port=port, log_level="error", lifespan=lifespan
+        )
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -1406,6 +1408,52 @@ def test_a_disconnect_before_hermes_sends_its_headers_still_clears_the_session(
     assert store.get(AgentSession, conversation_id) is None
     assert hermes.state.live == set()
     assert _pending(store, conversation_id) is None
+
+
+@pytest.mark.parametrize("order", ["disconnect then leave", "leave then disconnect"])
+def test_a_browser_disconnect_through_the_chat_route_still_clears_the_session(
+    hermes_sessions, tmp_path, order
+):
+    """The real route on Uvicorn: the disconnect cancels the request's own scope."""
+    import httpx
+
+    hermes = hermes_sessions
+    bind = _engine(tmp_path)
+    agent_store = create_store("agent", bind)
+    agent = HermesAgent(agent_store, hermes.url, "test-key")
+    app = create_app(chat_agent=agent, app_store_override=create_store("app", bind))
+    with (
+        _serve_hermes(app, lifespan="off") as url,
+        httpx.Client(base_url=url, timeout=10) as browser,
+    ):
+        chat = browser.post("/api/conversations", json={"temporary": True}).json()
+        body = {
+            "id": chat["id"],
+            "session_id": "550e8400-e29b-41d4-a716-446655440099",
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "hold-start"}]}
+            ],
+        }
+        stream = browser.stream("POST", "/api/chat", json=body)
+        response = stream.__enter__()
+        # Hermes has the request and has started the turn; its headers are held.
+        _wait_for(lambda: len(hermes.calls) == 1)
+        if order == "leave then disconnect":
+            assert browser.delete(f"/api/conversations/{chat['id']}").status_code == 204
+        # The browser goes away, and Hermes's headers arrive a moment later.
+        response.close()
+        stream.__exit__(None, None, None)
+        threading.Timer(0.15, hermes.gates["start"].set).start()
+        _wait_for(lambda: hermes.state.live == {"hermes-1"})
+        if order == "disconnect then leave":
+            time.sleep(0.5)
+            assert browser.delete(f"/api/conversations/{chat['id']}").status_code == 204
+        _wait_for(lambda: not agent._active)
+        # Gone after the leave, or after the retry that follows it.
+        agent.retry_pending_deletions()
+        assert hermes.state.live == set()
+        assert agent_store.get(AgentSession, chat["id"]) is None
+        assert _pending(agent_store, chat["id"]) is None
 
 
 def test_the_wait_for_hermes_headers_is_bounded(hermes_sessions, tmp_path, monkeypatch):

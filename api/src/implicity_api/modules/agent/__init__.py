@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import quote
 
+import anyio
 import httpx
 
 from implicity_api.models.agent import (
@@ -335,19 +336,23 @@ class HermesAgent:
     async def _record_opened_session(
         self, conversation_id: str, opening: asyncio.Future
     ) -> None:
-        try:
-            response = await asyncio.wait_for(
-                asyncio.shield(opening), HEADERS_WAIT_SECONDS
-            )
-        except BaseException:
-            opening.cancel()
-            return
-        try:
-            self._remember_session(
-                conversation_id, response.headers.get("x-hermes-session-id")
-            )
-        finally:
-            await response.aclose()
+        # The request's own scope is already cancelled (a closed browser cancels it, and
+        # again at every await), which asyncio.shield alone does not stop: shield this
+        # wait from it too.
+        with anyio.CancelScope(shield=True):
+            try:
+                response = await asyncio.wait_for(
+                    asyncio.shield(opening), HEADERS_WAIT_SECONDS
+                )
+            except BaseException:
+                opening.cancel()
+                return
+            try:
+                self._remember_session(
+                    conversation_id, response.headers.get("x-hermes-session-id")
+                )
+            finally:
+                await response.aclose()
 
     def _remember_session(self, conversation_id: str, session_id: str | None) -> None:
         """Keep a temporary turn's session id, on its row if there is one, else on the
