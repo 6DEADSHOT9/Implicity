@@ -181,6 +181,18 @@ class Stack:
         detail = f"{len(expected) - len(bad)}/{len(expected)} services healthy"
         return not bad, detail + (f"; not healthy: {bad}" if bad else "")
 
+    def hermes_setting(self, key: str):
+        """One Hermes setting as parsed JSON; a failed or unreadable read is an error, not a value."""
+        read = self.hermes("config", "get", key, "--json")
+        if read.returncode:
+            raise RuntimeError(
+                f"could not read Hermes's {key} setting (exit {read.returncode})"
+            )
+        try:
+            return json.loads(read.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"Hermes's {key} setting is not JSON") from error
+
     def started_at(self, ids: list[str]) -> dict[str, str]:
         """When each container last started: a restart keeps the id and changes this."""
         out = subprocess.run(
@@ -208,8 +220,8 @@ class Stack:
             "containers": sorted(ids),
             "started": self.started_at(ids),
             "env": hashlib.sha256((self.directory / ".env").read_bytes()).hexdigest(),
-            "model": self.hermes("config", "get", "model", "--json").stdout,
-            "tools": self.hermes("config", "get", "mcp_servers", "--json").stdout,
+            "model": self.hermes_setting("model"),
+            "tools": self.hermes_setting("mcp_servers"),
             "migration": lines[-1],
             "feature queries": self.registered_queries(),
         }

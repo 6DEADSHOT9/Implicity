@@ -386,7 +386,8 @@ class InspectedStack(acceptance.Stack):
 
     def hermes(self, *args):
         key = "model" if "model" in args else "tools"
-        return subprocess.CompletedProcess(args, 0, self.seen[key], "")
+        code = self.seen.get(f"{key}_rc", 0)
+        return subprocess.CompletedProcess(args, code, self.seen[key], "")
 
     def started_at(self, ids):
         return {i: self.seen["started"][i] for i in ids}
@@ -409,6 +410,47 @@ def test_a_snapshot_sees_lifecycle_and_the_event_stores_registered_queries(tmp_p
 def test_a_snapshot_that_cannot_read_the_migration_state_is_an_error(tmp_path):
     with pytest.raises(RuntimeError, match="migration"):
         InspectedStack(tmp_path, migration=(1, "")).snapshot()
+
+
+@pytest.mark.parametrize("which", ["model", "tools"])
+def test_a_snapshot_needs_both_hermes_reads_to_succeed_and_to_be_json(tmp_path, which):
+    with pytest.raises(RuntimeError, match="Hermes"):
+        InspectedStack(tmp_path, **{f"{which}_rc": 1, which: ""}).snapshot()
+    with pytest.raises(RuntimeError, match="Hermes"):
+        InspectedStack(tmp_path, **{which: "not json"}).snapshot()
+
+
+class ReadsFailOnThe(SetupStack):
+    """A healthy setup whose Hermes reads fail on one of its two snapshots."""
+
+    def __init__(self, tmp_path, fail_on, which):
+        super().__init__([KEY, SIGN_IN, SIGN_IN])
+        self.tmp_path, self.fail_on, self.which, self.taken = (
+            tmp_path,
+            fail_on,
+            which,
+            0,
+        )
+
+    def snapshot(self):
+        self.taken += 1
+        seen = (
+            {f"{self.which}_rc": 1, self.which: ""}
+            if self.taken == self.fail_on
+            else {}
+        )
+        return InspectedStack(self.tmp_path, **seen).snapshot()
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+@pytest.mark.parametrize("which", ["model", "tools"])
+def test_check_1_fails_when_a_hermes_setting_cannot_be_read_on_either_snapshot(
+    tmp_path, fail_on, which
+):
+    status, detail = check_setup(ReadsFailOnThe(tmp_path, fail_on, which))[0]
+    assert status == "FAIL" and "Hermes" in detail
+    healthy = check_setup(ReadsFailOnThe(tmp_path, 0, which))[0]
+    assert healthy[0] == "PASS"
 
 
 class BrokenSnapshot(SetupStack):
