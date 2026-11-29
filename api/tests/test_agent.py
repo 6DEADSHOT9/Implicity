@@ -995,3 +995,209 @@ def test_hermes_limit_without_windows_is_limited(quota_hermes, tmp_path):
     assert quota.state == "limited"
     assert quota.windows == ()
     assert quota.resets_at == "2026-12-01T12:00:00+00:00"
+
+
+@pytest.fixture
+def hermes_sessions():
+    """A Hermes that names a session per conversation and answers v0.23.4's deletes."""
+    app = FastAPI()
+    calls = []
+    sessions = {}
+    modes = {"delete": "ok"}
+
+    @app.post("/v1/responses")
+    async def responses(request: Request):
+        payload = await request.json()
+        session_id = sessions.setdefault(
+            payload["conversation"], f"hermes-{len(sessions) + 1}"
+        )
+        number = sum(1 for call in calls if call[0] == "POST") + 1
+        calls.append(("POST", payload["conversation"], dict(request.headers)))
+        events = [
+            {"type": "response.created", "response": {"id": f"resp-{number}"}},
+            {
+                "type": "response.output_item.added",
+                "item": {"type": "message", "id": f"msg-{number}"},
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": f"msg-{number}",
+                "delta": "hello",
+            },
+            {
+                "type": "response.output_item.done",
+                "item": {"type": "message", "id": f"msg-{number}"},
+            },
+            {
+                "type": "response.completed",
+                "response": {"id": f"resp-{number}", "usage": {"total_tokens": 1}},
+            },
+        ]
+
+        async def body():
+            for event in events:
+                yield f"data: {json.dumps(event)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            body(),
+            media_type="text/event-stream",
+            headers={"X-Hermes-Session-Id": session_id},
+        )
+
+    def deleted(kind):
+        def handler(request: Request, ident: str):
+            calls.append(("DELETE", f"{kind}/{ident}", dict(request.headers)))
+            mode = modes["delete"]
+            if mode == "fail":
+                return JSONResponse({"error": {"message": "boom"}}, status_code=500)
+            if mode == "missing":
+                return JSONResponse(
+                    {"error": {"message": "not found"}}, status_code=404
+                )
+            if mode == "active":
+                return JSONResponse(
+                    {"error": {"message": "turn running"}}, status_code=409
+                )
+            return JSONResponse({"id": ident, "deleted": True})
+
+        return handler
+
+    app.add_api_route("/v1/responses/{ident}", deleted("responses"), methods=["DELETE"])
+    app.add_api_route("/api/sessions/{ident}", deleted("sessions"), methods=["DELETE"])
+    with _serve_hermes(app) as base_url:
+        yield base_url, calls, modes
+
+
+def _agent_with_turns(base_url, tmp_path, conversations=1, turns=1):
+    bind = create_engine(f"sqlite:///{tmp_path / 'agent-delete.db'}")
+    Base.metadata.create_all(bind)
+    store = create_store("agent", bind)
+    agent = HermesAgent(store, base_url, "test-key")
+    ids = []
+    for index in range(conversations):
+        conversation_id = f"550e8400-e29b-41d4-a716-44665544010{index}"
+        agent.start_conversation(conversation_id)
+        for _turn in range(turns):
+
+            async def collect(conversation_id=conversation_id):
+                return [
+                    part
+                    async for part in agent.send(conversation_id, UserMessage("Hi"))
+                ]
+
+            asyncio.run(collect())
+        ids.append(conversation_id)
+    return agent, store, ids
+
+
+def _deletes(calls):
+    return [call[1] for call in calls if call[0] == "DELETE"]
+
+
+def test_deleting_a_conversation_deletes_its_hermes_session_and_its_row(
+    hermes_sessions, tmp_path
+):
+    base_url, calls, _ = hermes_sessions
+    agent, store, [conversation_id] = _agent_with_turns(base_url, tmp_path, turns=2)
+    assert agent.delete_conversation(conversation_id) is True
+    # Both stored answers (each holds the chat so far) and the session's transcript.
+    assert sorted(_deletes(calls)) == [
+        "responses/resp-1",
+        "responses/resp-2",
+        "sessions/hermes-1",
+    ]
+    assert all(
+        call[2]["authorization"] == "Bearer test-key"
+        for call in calls
+        if call[0] == "DELETE"
+    )
+    assert store.get(AgentSession, conversation_id) is None
+
+
+def test_an_ordinary_conversation_keeps_its_session_when_another_is_deleted(
+    hermes_sessions, tmp_path
+):
+    base_url, calls, _ = hermes_sessions
+    agent, store, [gone, kept] = _agent_with_turns(base_url, tmp_path, conversations=2)
+    agent.delete_conversation(gone)
+    assert store.get(AgentSession, gone) is None
+    assert store.get(AgentSession, kept) is not None
+    assert "sessions/hermes-2" not in _deletes(calls)
+    assert "responses/resp-2" not in _deletes(calls)
+
+
+@pytest.mark.parametrize("mode", ["fail", "active"])
+def test_a_hermes_that_cannot_delete_does_not_stop_the_agent_row_going(
+    hermes_sessions, tmp_path, mode
+):
+    base_url, calls, modes = hermes_sessions
+    agent, store, [conversation_id] = _agent_with_turns(base_url, tmp_path)
+    modes["delete"] = mode
+    # Hermes's own retention clears what it kept (README); nothing is raised.
+    assert agent.delete_conversation(conversation_id) is False
+    assert store.get(AgentSession, conversation_id) is None
+
+
+def test_an_unreachable_hermes_does_not_stop_the_agent_row_going(tmp_path):
+    agent, store, [conversation_id] = _agent_with_turns_unreachable(tmp_path)
+    assert agent.delete_conversation(conversation_id) is False
+    assert store.get(AgentSession, conversation_id) is None
+
+
+def _agent_with_turns_unreachable(tmp_path):
+    bind = create_engine(f"sqlite:///{tmp_path / 'agent-unreachable.db'}")
+    Base.metadata.create_all(bind)
+    store = create_store("agent", bind)
+    agent = HermesAgent(store, "http://127.0.0.1:9", "test-key")
+    conversation_id = "550e8400-e29b-41d4-a716-446655440200"
+    agent.start_conversation(conversation_id)
+    row = store.get(AgentSession, conversation_id)
+    row.data = {
+        **row.data,
+        "hermes_session_ids": ["hermes-1"],
+        "hermes_response_ids": ["resp-1"],
+    }
+    store.put(row)
+    return agent, store, [conversation_id]
+
+
+def test_a_session_hermes_no_longer_has_counts_as_deleted(hermes_sessions, tmp_path):
+    base_url, _, modes = hermes_sessions
+    agent, store, [conversation_id] = _agent_with_turns(base_url, tmp_path)
+    modes["delete"] = "missing"
+    assert agent.delete_conversation(conversation_id) is True
+    assert store.get(AgentSession, conversation_id) is None
+
+
+def test_deleting_a_conversation_that_never_reached_hermes_asks_it_nothing(
+    hermes_sessions, tmp_path
+):
+    base_url, calls, _ = hermes_sessions
+    bind = create_engine(f"sqlite:///{tmp_path / 'agent-never.db'}")
+    Base.metadata.create_all(bind)
+    store = create_store("agent", bind)
+    agent = HermesAgent(store, base_url, "test-key")
+    conversation_id = "550e8400-e29b-41d4-a716-446655440300"
+    agent.start_conversation(conversation_id)
+    assert agent.delete_conversation(conversation_id) is True
+    assert store.get(AgentSession, conversation_id) is None
+    assert calls == []
+    # Deleting what is already gone is harmless.
+    assert agent.delete_conversation(conversation_id) is True
+
+
+def test_a_late_turn_does_not_bring_a_deleted_agent_row_back(hermes_sessions, tmp_path):
+    base_url, _, _ = hermes_sessions
+    agent, store, [conversation_id] = _agent_with_turns(base_url, tmp_path)
+    admitted, release = agent.admit(conversation_id, UserMessage("Hi"))
+    agent.delete_conversation(conversation_id)
+
+    async def finish():
+        try:
+            return [part async for part in admitted]
+        finally:
+            release()
+
+    asyncio.run(finish())
+    assert store.get(AgentSession, conversation_id) is None

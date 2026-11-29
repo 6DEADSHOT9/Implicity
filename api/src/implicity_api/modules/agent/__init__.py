@@ -10,6 +10,7 @@ from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -229,6 +230,65 @@ class HermesAgent:
         else:
             session.instructions = asdict(context)
             self._store.put(session)
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        """Delete a conversation's Hermes session, stored answers and this row.
+
+        Hermes v0.23.4 has two delete calls and no way to find a conversation's ids,
+        so the ids seen during each turn are kept in the row. The row goes whatever
+        Hermes answers; False means Hermes kept something, which its own retention
+        clears (README, Temporary chat). Never raises for a Hermes failure.
+        """
+        conversation_id = str(uuid.UUID(conversation_id))
+        self.cancel(conversation_id)
+        row = self._store.get(AgentSession, conversation_id)
+        if row is None:
+            return True
+        paths = [
+            f"/v1/responses/{quote(response_id, safe='')}"
+            for response_id in row.data.get("hermes_response_ids", [])
+        ] + [
+            f"/api/sessions/{quote(session_id, safe='')}"
+            for session_id in row.data.get("hermes_session_ids", [])
+        ]
+        deleted = not paths or bool(self._api_key)
+        for path in paths if deleted else []:
+            try:
+                response = httpx.delete(
+                    f"{self._base_url}{path}",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    timeout=10,
+                )
+            except httpx.HTTPError:
+                # Hermes is not answering: asking again for each id would only wait.
+                deleted = False
+                break
+            # Already gone counts as deleted; a running turn (409) or an error does not.
+            if response.status_code != 404 and not response.is_success:
+                deleted = False
+        self._store.delete(AgentSession, conversation_id)
+        return deleted
+
+    def _remember_hermes_ids(
+        self, conversation_id: str, session_id: str | None, response_id: str | None
+    ) -> None:
+        """Keep what a later delete needs. A deleted row stays deleted."""
+        row = self._store.get(AgentSession, conversation_id)
+        if row is None:
+            return
+        data = dict(row.data)
+        for key, value in (
+            ("hermes_session_ids", session_id),
+            ("hermes_response_ids", response_id),
+        ):
+            known = data.get(key, [])
+            if value and value not in known:
+                data[key] = [*known, value]
+        if data != row.data:
+            # shortcut: a leave between this read and write could bring the row back,
+            # leaving ids Hermes's retention then clears; upgrade if that ever shows.
+            row.data = data
+            self._store.put(row)
 
     def cancel(self, conversation_id: str) -> None:
         with self._active_lock:
@@ -522,6 +582,11 @@ class HermesAgent:
                         item_id = str(item.get("id") or event.get("item_id") or "")
                         parts = []
                         if event_type == "response.created":
+                            self._remember_hermes_ids(
+                                conversation_id,
+                                response.headers.get("x-hermes-session-id"),
+                                str(event["response"]["id"]),
+                            )
                             parts.append(
                                 {"type": "start", "messageId": event["response"]["id"]}
                             )

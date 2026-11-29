@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 
 from implicity_api.models.app import Conversation, Message
 from implicity_api.modules.app import store
+from implicity_api.stores.app import ask_agent_to_delete
 
 
 def create_conversation(
@@ -77,11 +78,12 @@ def save_message(
     )
 
 
-def delete_temporary_conversation(app_store, conversation_id: str) -> bool:
+def delete_temporary_conversation(
+    app_store, conversation_id: str, get_agent=None
+) -> bool:
     """Leaving a temporary chat deletes it. An ordinary chat is never deleted here."""
-    return (
-        app_store.delete_temporary_conversations(
-            conversation_id=str(UUID(conversation_id))
-        )
-        == 1
+    removed = app_store.delete_temporary_conversations(
+        conversation_id=str(UUID(conversation_id))
     )
+    ask_agent_to_delete(removed, get_agent)
+    return len(removed) == 1

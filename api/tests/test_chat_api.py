@@ -20,9 +20,14 @@ SESSION_ID = "550e8400-e29b-41d4-a716-446655440099"
 class FakeAgent:
     def __init__(self):
         self.started = []
+        self.deleted = []
 
     def start_conversation(self, conversation_id):
         self.started.append(conversation_id)
+
+    def delete_conversation(self, conversation_id):
+        self.deleted.append(conversation_id)
+        return True
 
     def send(self, _conversation_id, message):
         async def parts():

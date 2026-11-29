@@ -8,12 +8,15 @@ from sqlalchemy import create_engine, text
 from test_chat_api import SESSION_ID, FakeAgent
 
 
-def make_client(tmp_path):
+def make_client(tmp_path, agent=None):
     bind = create_engine(f"sqlite:///{tmp_path / 'temporary.db'}")
     for metadata in METADATA.values():
         metadata.create_all(bind)
     return TestClient(
-        create_app(chat_agent=FakeAgent(), app_store_override=create_store("app", bind))
+        create_app(
+            chat_agent=agent or FakeAgent(),
+            app_store_override=create_store("app", bind),
+        )
     )
 
 
@@ -116,3 +119,108 @@ def test_the_daily_cleanup_removes_only_temporary_chats_older_than_a_day(tmp_pat
         "new-temporary",
         "old-ordinary",
     }
+
+
+def test_leaving_a_temporary_chat_asks_the_agent_to_delete_its_session(tmp_path):
+    agent = FakeAgent()
+    with make_client(tmp_path, agent) as client:
+        temporary = client.post("/api/conversations", json={"temporary": True}).json()
+        send(client, temporary["id"])
+        assert agent.deleted == []
+        assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 204
+        assert agent.deleted == [temporary["id"]]
+
+
+def test_an_ordinary_chat_keeps_its_agent_session(tmp_path):
+    agent = FakeAgent()
+    with make_client(tmp_path, agent) as client:
+        ordinary = client.post("/api/conversations").json()
+        send(client, ordinary["id"])
+        assert client.delete(f"/api/conversations/{ordinary['id']}").status_code == 404
+        # A repeated or wrong leave never reaches the agent either.
+        assert client.delete(f"/api/conversations/{ordinary['id']}").status_code == 404
+        assert agent.deleted == []
+
+
+def test_an_agent_that_cannot_delete_does_not_block_leaving(tmp_path):
+    class Failing(FakeAgent):
+        def delete_conversation(self, conversation_id):
+            super().delete_conversation(conversation_id)
+            raise RuntimeError("Hermes is down")
+
+    agent = Failing()
+    with make_client(tmp_path, agent) as client:
+        temporary = client.post("/api/conversations", json={"temporary": True}).json()
+        send(client, temporary["id"])
+        assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 204
+        assert agent.deleted == [temporary["id"]]
+        assert client.get(f"/api/conversations/{temporary['id']}").status_code == 404
+        assert stored_rows(tmp_path, "conversations") == []
+        assert stored_rows(tmp_path, "messages") == []
+
+
+def cleanup_store(tmp_path, now):
+    from datetime import timedelta
+
+    bind = create_engine(f"sqlite:///{tmp_path / 'cleanup-agent.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    app_store = create_store("app", bind)
+    made = {}
+    for name, age, temporary in [
+        ("old-temporary", timedelta(days=1, minutes=1), True),
+        ("new-temporary", timedelta(hours=23), True),
+        ("old-ordinary", timedelta(days=30), False),
+    ]:
+        made[name] = create_conversation(app_store, now - age, temporary).id
+    return app_store, made
+
+
+def test_the_daily_cleanup_asks_the_agent_to_delete_each_leftover(tmp_path):
+    from datetime import datetime, timezone
+
+    from implicity_api.modules.app import discard_expired_temporary_chats
+
+    now = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
+    app_store, made = cleanup_store(tmp_path, now)
+    agent = FakeAgent()
+    assert discard_expired_temporary_chats(app_store, now, lambda: agent) == 1
+    # Only the leftover: not a recent temporary chat, not an ordinary one.
+    assert agent.deleted == [made["old-temporary"]]
+
+
+def test_the_daily_cleanup_goes_on_when_the_agent_fails(tmp_path):
+    from datetime import datetime, timezone
+
+    from implicity_api.modules.app import discard_expired_temporary_chats
+
+    now = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
+    app_store, made = cleanup_store(tmp_path, now)
+    older = create_conversation(app_store, now.replace(year=2026, month=5), True).id
+
+    class Failing(FakeAgent):
+        def delete_conversation(self, conversation_id):
+            super().delete_conversation(conversation_id)
+            raise RuntimeError("Hermes is down")
+
+    agent = Failing()
+    assert discard_expired_temporary_chats(app_store, now, lambda: agent) == 2
+    # The first failure did not stop the second chat's session from being asked about.
+    assert sorted(agent.deleted) == sorted([made["old-temporary"], older])
+    remaining = {row.id for row in app_store.list(Conversation)}
+    assert remaining == {made["new-temporary"], made["old-ordinary"]}
+
+
+def test_the_daily_cleanup_builds_no_agent_when_nothing_is_left(tmp_path):
+    from datetime import datetime, timezone
+
+    from implicity_api.modules.app import discard_expired_temporary_chats
+
+    now = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
+    app_store, _ = cleanup_store(tmp_path, now)
+    discard_expired_temporary_chats(app_store, now, lambda: FakeAgent())
+
+    def refuse():
+        raise AssertionError("no agent is needed when there is nothing to delete")
+
+    assert discard_expired_temporary_chats(app_store, now, refuse) == 0

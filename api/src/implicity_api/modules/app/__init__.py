@@ -6,6 +6,7 @@ from implicity_api.stores.app import (
     UNATTACHED_MESSAGE_SPEC_RETENTION as UNATTACHED_MESSAGE_SPEC_RETENTION,
 )
 from implicity_api.stores.app import (
+    ask_agent_to_delete,
     create_app_store,
     expiry_cutoff,
     temporary_chat_cutoff,
@@ -57,5 +58,9 @@ def discard_unattached_message_specs(app_store=store, now=None) -> int:
     return app_store.delete_unattached_message_specs_before(expiry_cutoff(now))
 
 
-def discard_expired_temporary_chats(app_store=store, now=None) -> int:
-    return app_store.delete_temporary_conversations(before=temporary_chat_cutoff(now))
+def discard_expired_temporary_chats(app_store=store, now=None, get_agent=None) -> int:
+    removed = app_store.delete_temporary_conversations(
+        before=temporary_chat_cutoff(now)
+    )
+    ask_agent_to_delete(removed, get_agent)
+    return len(removed)

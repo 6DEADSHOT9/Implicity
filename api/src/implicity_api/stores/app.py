@@ -1,3 +1,5 @@
+import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import JSON, Column, MetaData, String, Table, delete, select, update
@@ -6,6 +8,7 @@ from sqlalchemy.engine import Engine
 from implicity_api.db import engine
 from implicity_api.models.message_spec import message_specs
 
+logger = logging.getLogger(__name__)
 UNATTACHED_MESSAGE_SPEC_RETENTION = timedelta(days=1)
 TEMPORARY_CHAT_RETENTION = timedelta(days=1)
 
@@ -51,11 +54,11 @@ def delete_temporary_conversations(
     *,
     conversation_id: str | None = None,
     before: str | None = None,
-) -> int:
+) -> list[str]:
     """Delete temporary chats, their messages and attached specs, in one transaction.
 
     Pass one chat to delete when it is left, or a cutoff for the daily cleanup.
-    Ordinary chats are never touched.
+    Ordinary chats are never touched. Returns the ids removed.
     """
     with bind.begin() as connection:
         rows = connection.execute(select(_conversations.c.id, _conversations.c.data))
@@ -68,7 +71,7 @@ def delete_temporary_conversations(
             and (before is None or row.data["created_at"] < before)
         ]
         if not ids:
-            return 0
+            return []
         # Lock the chats first, on every database: on PostgreSQL this write waits for a
         # send holding the row (FOR SHARE), on SQLite it is the write lock. A send after
         # it finds no chat; a send before it is seen by the reads below.
@@ -98,11 +101,33 @@ def delete_temporary_conversations(
             .where(_conversations.c.id.in_(ids))
             .returning(_conversations.c.id)
         )
-        return len(removed.all())
+        return [row.id for row in removed]
 
 
-def discard_expired_temporary_chats() -> int:
-    return delete_temporary_conversations(before=temporary_chat_cutoff())
+def ask_agent_to_delete(
+    conversation_ids: list[str], get_agent: Callable | None
+) -> None:
+    """Ask the Agent, by its public interface, to delete each chat's Hermes session.
+
+    The chats are already gone from the app, so a failure here is logged and goes no
+    further: Hermes's own retention clears what it kept (README, Temporary chat).
+    The Agent is built only when there is something to ask, so startup stays light.
+    """
+    if not conversation_ids or get_agent is None:
+        return
+    for conversation_id in conversation_ids:
+        try:
+            get_agent().delete_conversation(conversation_id)
+        except Exception:
+            logger.exception(
+                "Could not ask the Agent to delete a temporary chat's session"
+            )
+
+
+def discard_expired_temporary_chats(get_agent: Callable | None = None) -> int:
+    removed = delete_temporary_conversations(before=temporary_chat_cutoff())
+    ask_agent_to_delete(removed, get_agent)
+    return len(removed)
 
 
 def create_app_store():

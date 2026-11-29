@@ -214,9 +214,18 @@ class ModuleStore:
             raise PermissionError("Only the app store owns message specs")
         return delete_unattached_message_specs_before(cutoff, self.__engine)
 
+    def delete(self, model: type, row_id: str) -> bool:
+        """Delete one row of the module's own table; True when there was one."""
+        _check_model(model, self.__owner)
+        with self._session() as session, session.begin():
+            row = session.get(model, row_id)
+            if row is not None:
+                session.delete(row)
+            return row is not None
+
     def delete_temporary_conversations(
         self, *, conversation_id: str | None = None, before: str | None = None
-    ) -> int:
+    ) -> list[str]:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns conversations")
         return delete_temporary_conversations(

@@ -126,18 +126,18 @@ async def cleanup_message_specs() -> None:
         logger.exception("Unattached message spec cleanup failed")
 
 
-async def cleanup_temporary_chats() -> None:
+async def cleanup_temporary_chats(get_agent=None) -> None:
     try:
-        await asyncio.to_thread(discard_expired_temporary_chats)
+        await asyncio.to_thread(discard_expired_temporary_chats, get_agent)
     except Exception:
         logger.exception("Temporary chat cleanup failed")
 
 
-async def daily_message_spec_cleanup() -> None:
+async def daily_message_spec_cleanup(get_agent=None) -> None:
     while True:
         await asyncio.sleep(24 * 60 * 60)
         await cleanup_message_specs()
-        await cleanup_temporary_chats()
+        await cleanup_temporary_chats(get_agent)
 
 
 def create_app(
@@ -192,10 +192,10 @@ def create_app(
         nonlocal mcp_http, mcp_start
         async with create_task_group() as task_group:
             await cleanup_message_specs()
-            await cleanup_temporary_chats()
+            await cleanup_temporary_chats(get_agent)
             tasks = [
                 asyncio.create_task(daily_backups()),
-                asyncio.create_task(daily_message_spec_cleanup()),
+                asyncio.create_task(daily_message_spec_cleanup(get_agent)),
             ]
             mcp_start = task_group, Lock()
             try:
@@ -291,7 +291,7 @@ def create_app(
 
         try:
             deleted = delete_temporary_conversation(
-                get_conversation_store(), conversation_id
+                get_conversation_store(), conversation_id, get_agent
             )
         except ValueError as error:
             raise HTTPException(

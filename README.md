@@ -87,6 +87,15 @@ does: they reach the published port through `host.docker.internal`, and no gate 
 from your browser (ADR 0030). Implicity's tool server (`/mcp`) is reachable only on the stack's
 internal network, never through a published port; Hermes calls it there without the passcode.
 
+A temporary chat is deleted when you leave it, and the app asks the Agent to delete its Hermes
+session and stored answers too. Hermes v0.23.4 has two delete calls for this (`DELETE
+/api/sessions/{id}` and `DELETE /v1/responses/{id}`); the Agent keeps the ids it sees during each
+turn, because Hermes cannot look them up by conversation. If Hermes cannot delete (it is down, or a
+turn is still running), the app's own copy is deleted anyway and Hermes keeps its own, which it does
+not clear soon: it holds only the newest 100 stored answers, and clears old sessions only when its
+`sessions.auto_prune` setting is on, which is off by default (90 days when on). Until then
+the text of that chat stays in the `hermes-data` volume; this is the limit of what the app can promise.
+
 PostHog serves plain HTTP only on a loopback-bound port; its secure redirect and
 secure cookies are disabled for this local-only endpoint. The capture proxy routes
 SDK requests to the pinned capture service. PostHog data services use a private
