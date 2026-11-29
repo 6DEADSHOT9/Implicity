@@ -37,20 +37,21 @@ def snapshot_directory(database: Path, root: Path | None = None) -> Path:
     return (root or database.parent / "backups") / database.name
 
 
-def _drop_temporary_chats(snapshot: Path) -> None:
-    """A temporary chat is deleted when left, so no snapshot may bring it back."""
+def _scrub(snapshot: Path) -> None:
+    """Publish only a rebuilt copy without temporary chats.
+
+    A raw copy carries the live file's free pages, and a chat deleted earlier
+    still has its bytes there, so the copy is rebuilt every time.
+    """
     engine = create_engine(f"sqlite:///{snapshot}")
     try:
         tables = set(inspect(engine).get_table_names())
-        if not {"conversations", "messages", "message_specs"} <= tables:
-            return
-        removed = delete_temporary_conversations(engine)
+        if {"conversations", "messages", "message_specs"} <= tables:
+            delete_temporary_conversations(engine)
     finally:
         engine.dispose()
-    if removed:
-        # Deleted rows stay readable in free pages until the file is rebuilt.
-        with closing(sqlite3.connect(snapshot)) as copy:
-            copy.execute("VACUUM")
+    with closing(sqlite3.connect(snapshot)) as copy:
+        copy.execute("VACUUM")
 
 
 def backup_database(
@@ -73,7 +74,7 @@ def backup_database(
         ) as source:
             with closing(sqlite3.connect(temp)) as target:
                 source.backup(target)
-        _drop_temporary_chats(temp)
+        _scrub(temp)
         os.replace(temp, destination)
     finally:
         temp.unlink(missing_ok=True)

@@ -147,16 +147,27 @@ class ModuleStore:
             literal(row.conversation_id),
             literal(row.data, type_=JSON),
         )
-        statement = Message.__table__.insert().from_select(
-            columns,
-            select(*values).where(
-                select(Conversation.id)
-                .where(Conversation.id == row.conversation_id)
-                .exists()
-            ),
+        statement = (
+            Message.__table__.insert()
+            .from_select(
+                columns,
+                select(*values).where(
+                    select(Conversation.id)
+                    .where(Conversation.id == row.conversation_id)
+                    .exists()
+                ),
+            )
+            .returning(Message.id)
         )
         with self._session() as session, session.begin():
-            if session.execute(statement).rowcount != 1:
+            # Hold the chat while writing (FOR SHARE; a database without row locks
+            # relies on the statement below being atomic). Read the result.
+            held = session.execute(
+                select(Conversation.id)
+                .where(Conversation.id == row.conversation_id)
+                .with_for_update(read=True)
+            ).first()
+            if held is None or session.execute(statement).scalar_one_or_none() is None:
                 raise ValueError("Conversation does not exist")
         return row
 

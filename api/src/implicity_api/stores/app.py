@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import JSON, Column, MetaData, String, Table, delete, select
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy import JSON, Column, MetaData, String, Table, delete, select, update
+from sqlalchemy.engine import Engine
 
 from implicity_api.db import engine
 from implicity_api.models.message_spec import message_specs
@@ -42,15 +42,6 @@ def discard_unattached_message_specs() -> int:
     return delete_unattached_message_specs_before(expiry_cutoff())
 
 
-def begin_write(connection: Connection) -> None:
-    """Take the write lock before reading, so a leave and a write are ordered.
-
-    shortcut: SQLite only; revisit if the database moves to another kind of server.
-    """
-    if connection.dialect.name == "sqlite":
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-
-
 def temporary_chat_cutoff(now: datetime | None = None) -> str:
     return ((now or datetime.now(timezone.utc)) - TEMPORARY_CHAT_RETENTION).isoformat()
 
@@ -67,8 +58,8 @@ def delete_temporary_conversations(
     Ordinary chats are never touched.
     """
     with bind.begin() as connection:
-        begin_write(connection)
         rows = connection.execute(select(_conversations.c.id, _conversations.c.data))
+        # The marker and the age never change, so choosing before locking is safe.
         ids = [
             row.id
             for row in rows
@@ -78,8 +69,20 @@ def delete_temporary_conversations(
         ]
         if not ids:
             return 0
+        # Lock the chats first, on every database: on PostgreSQL this write waits for a
+        # send holding the row (FOR SHARE), on SQLite it is the write lock. A send after
+        # it finds no chat; a send before it is seen by the reads below.
+        connection.execute(
+            update(_conversations)
+            .where(_conversations.c.id.in_(ids))
+            .values(id=_conversations.c.id)
+        )
+        # Lock the messages before reading what they point at, so an attach is either
+        # seen here or finds its message gone.
         messages = connection.execute(
-            select(_messages.c.data).where(_messages.c.conversation_id.in_(ids))
+            select(_messages.c.data)
+            .where(_messages.c.conversation_id.in_(ids))
+            .with_for_update()
         )
         spec_ids = [
             m.data["message_spec_id"] for m in messages if m.data.get("message_spec_id")
@@ -90,8 +93,12 @@ def delete_temporary_conversations(
         connection.execute(
             delete(_messages).where(_messages.c.conversation_id.in_(ids))
         )
-        connection.execute(delete(_conversations).where(_conversations.c.id.in_(ids)))
-        return len(ids)
+        removed = connection.execute(
+            delete(_conversations)
+            .where(_conversations.c.id.in_(ids))
+            .returning(_conversations.c.id)
+        )
+        return len(removed.all())
 
 
 def discard_expired_temporary_chats() -> int:
