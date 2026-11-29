@@ -111,6 +111,9 @@ class Stack:
             "COMPOSE_FILE": str(directory / "compose.yaml"),
             "COMPOSE_ENV_FILES": str(directory / ".env"),
             "IMPLICITY_SETUP_NO_BROWSER": "1",
+            # Nested setup reports the checkpoint but leaves the instruction to this runner,
+            # which prints it only once it has decided the stack is its own.
+            "IMPLICITY_SETUP_QUIET_SIGNIN": "1",
         }  # fmt: skip
 
     def _compose_args(self, *args: str) -> list[str]:
@@ -277,10 +280,50 @@ class Stack:
             "env_file": os.path.realpath(self.directory / ".env"),
         }
 
+    def _resources(self) -> list[str]:
+        """Identities of the project's volumes and networks as they are now. A volume is named
+        and dated, since a later stack that reuses the project name reuses the volume names."""
+        label = f"label={PROJECT_LABEL}={self.project}"
+        found = []
+        names = subprocess.run(
+            ["docker", "volume", "ls", "-q", "--filter", label],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()  # fmt: skip
+        for name in names:
+            made = subprocess.run(
+                ["docker", "volume", "inspect", name, "--format", "{{.CreatedAt}}"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()  # fmt: skip
+            found.append(f"volume {name} made {made}")
+        found += [
+            f"network {net}"
+            for net in subprocess.run(
+                ["docker", "network", "ls", "-q", "--no-trunc", "--filter", label],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.split()  # fmt: skip
+        ]
+        return sorted(found)
+
     def record_owner(self) -> None:
         """Write down, in this directory, which project it made. A container's label does not
         survive a stop, so this is what lets a stopped stack still be told from someone else's."""
-        (self.directory / OWNER_FILE).write_text(json.dumps(self._record()))
+        (self.directory / OWNER_FILE).write_text(
+            json.dumps({**self._record(), "resources": []})
+        )
+
+    def record_resources(self) -> None:
+        """Add the project's volumes and networks, as they are now, to the record, so removal
+        can be limited to exactly what this run made. Only for a project that is ours."""
+        path = self.directory / OWNER_FILE
+        if not path.exists() or not self.owned()[0]:
+            return
+        written = json.loads(path.read_text())
+        written["resources"] = sorted(
+            {*written.get("resources", []), *self._resources()}
+        )
+        path.write_text(json.dumps(written))
 
     def _recorded(self) -> tuple[bool, str]:
         path = self.directory / OWNER_FILE
@@ -292,10 +335,16 @@ class Stack:
         try:
             written = json.loads(path.read_text())
         except ValueError:
-            written = None
-        if written != self._record():
+            written = {}
+        proof = {key: written.get(key) for key in self._record()}
+        if proof != self._record():
             return False, (
                 f"the ownership record in {self.directory} is not for project {self.project} here"
+            )
+        known = set(written.get("resources", []))
+        if strange := [item for item in self._resources() if item not in known]:
+            return False, (
+                f"{strange[0]} of project {self.project} is not one this directory recorded"
             )
         return True, ""
 
@@ -334,6 +383,9 @@ class Stack:
             )
         if left := self.existing():
             return Outcome(f"teardown left resources behind: {left}")
+        (self.directory / OWNER_FILE).unlink(
+            missing_ok=True
+        )  # a used record authorises nothing
         return Outcome("removed")
 
 
@@ -344,12 +396,14 @@ def finish(stack: Stack, clone: Path, outcome: str) -> str:
     return outcome
 
 
-def handoff(stack: Stack, clone: Path, kept: bool, outcome: str | None) -> str:
+def handoff(
+    stack: Stack, clone: Path, kept: bool, outcome: str | None, decision=None
+) -> str:
     """What to tell the person once the run is over. Nothing destructive is ever suggested for a
     project whose containers are not this clone's, and removal is offered only through
     `make acceptance-down`, which runs the same ownership check as automatic cleanup."""
     if outcome is None:
-        ok, why = stack.may_remove()
+        ok, why = decision if decision is not None else stack.may_remove()
         outcome = Outcome("") if ok else refusal(why)
     if outcome.refused:
         return (
@@ -373,14 +427,20 @@ def handoff(stack: Stack, clone: Path, kept: bool, outcome: str | None) -> str:
 def close_out(stack: Stack, clone: Path, results: dict, keep: bool) -> dict:
     """End of a fresh run: tidy up or hand over, then make the results agree with that.
 
-    If ownership is refused now, even after checks that printed commands for the project,
-    those commands are taken out: nothing is suggested for a project this directory does
-    not own. The results are changed in place and returned.
+    Ownership is decided once, here, and the handoff and the report both follow it. If it is
+    refused, even after checks that printed commands for the project, those commands are taken
+    out: nothing is suggested for a project this directory does not own. The results are
+    changed in place and returned.
     """
+    stack.record_resources()
+    decision = stack.may_remove()
+    ok, why = decision
     kept = keep or any(status == HUMAN for status, _ in results.values())
-    outcome = None if kept else finish(stack, clone, stack.teardown())
-    print(handoff(stack, clone, kept, outcome))
-    ok, why = stack.may_act()
+    if not ok:
+        outcome = refusal(why)
+    else:
+        outcome = None if kept else finish(stack, clone, stack.teardown())
+    print(handoff(stack, clone, kept, outcome, decision))
     if not ok:
         for name, (status, detail) in list(results.items()):
             if status == HUMAN:
@@ -390,6 +450,27 @@ def close_out(stack: Stack, clone: Path, results: dict, keep: bool) -> dict:
                     f"{stack.project}: {why}",
                 )
     return results
+
+
+ENDPOINTS = {"WEB_PORT": ("web-development", 5173), **events.PUBLISHED}
+
+
+def resolve_endpoints(stack: Stack, values: dict, endpoints=None) -> dict:
+    """The dotenv values with each port replaced by the one the running stack really published.
+
+    Docker fixed its bindings when the stack started; the shell that runs acceptance later may
+    interpolate other values. Asking the running project keeps routing on what is actually
+    there, and a service that publishes nothing is an error, not a guess.
+    """
+    resolved = dict(values)
+    for setting, (service, port) in (endpoints or ENDPOINTS).items():
+        out = stack.compose(
+            "port", service, str(port), capture_output=True, check=False
+        )
+        if out.returncode or not out.stdout.strip():
+            raise RuntimeError(f"{service} publishes no port {port}: is the stack up?")
+        resolved[setting] = out.stdout.strip().splitlines()[0].rsplit(":", 1)[1]
+    return resolved
 
 
 def teardown_here(directory: Path, environ) -> tuple[int, str]:
@@ -781,7 +862,12 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
     try:
         results["1 one command brings it up"] = check_setup(stack, bootstrap)
         if results["1 one command brings it up"][0] == PASS:
-            results.update(stack_checks(stack, read_env(clone / ".env")))
+            try:
+                routed = resolve_endpoints(stack, read_env(clone / ".env"))
+            except RuntimeError as error:
+                results["endpoints"] = (FAIL, str(error))
+            else:
+                results.update(stack_checks(stack, routed))
         return results
     finally:
         print(
@@ -819,7 +905,11 @@ def main() -> int:
                 f"Refusing to act on another directory's stack: {why}", file=sys.stderr
             )
             return 1
-        values.setdefault("WEB_PORT", "5173")
+        try:
+            values = resolve_endpoints(stack, values)
+        except RuntimeError as error:
+            print(f"Cannot route to the running stack: {error}", file=sys.stderr)
+            return 1
         return report(stack_checks(stack, values))
     return report(fresh(arguments.keep))
 

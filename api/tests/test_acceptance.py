@@ -13,6 +13,7 @@ import pytest
 from test_event_acceptance import Shell
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "acceptance.py"
+API_SRC = SCRIPT.parents[1] / "api" / "src"
 spec = importlib.util.spec_from_file_location("acceptance", SCRIPT)
 acceptance = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acceptance)
@@ -584,6 +585,7 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
         stack.claim()  # nothing has this project's name yet
         stack.record_owner()  # as a fresh run does when it creates the stack
         stack.compose("up", "-d", "--no-build", "--pull", "never")
+        stack.record_resources()  # and as it does once the stack is up
         assert listed(own)[0] and listed(unrelated)[0]
         # A nested command, like the compose calls in setup, sees this run's project.
         nested = subprocess.run(
@@ -1047,6 +1049,7 @@ def test_a_stopped_foreign_project_with_volumes_is_refused_and_its_data_survives
         (a / ".env").write_text(f"COMPOSE_PROJECT_NAME={foreign}\n")
         owner = acceptance.Stack(a, foreign)
         owner.record_owner()
+        owner.record_resources()
         code, text = acceptance.teardown_here(a, {})
         assert code == 0, text
         assert listed(foreign) == ([], [])
@@ -1085,3 +1088,204 @@ def test_after_a_late_refusal_the_whole_console_has_no_command_for_that_project(
     ):
         assert command not in printed, command
     assert "c1" in printed and stack.directory.exists()
+
+
+def project_dir(directory, name):
+    directory.mkdir(exist_ok=True)
+    for file, text in (
+        ("compose.yaml", FIXTURE),
+        (".env.example", ""),
+        (".env", f"COMPOSE_PROJECT_NAME={name}\n"),
+    ):
+        (directory / file).write_text(text)
+
+
+def run_project(directory, name, *args):
+    subprocess.run(
+        ["docker", "compose", "-p", name, "-f", str(directory / "compose.yaml"), *args],
+        cwd=directory, check=True, capture_output=True, text=True,
+    )  # fmt: skip
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_an_old_record_cannot_authorise_removing_a_later_stack_that_reused_the_name(
+    tmp_path, monkeypatch
+):
+    name = f"acc-test-stale-{uuid.uuid4().hex[:6]}"
+    a, b = tmp_path / "a", tmp_path / "b"
+    try:
+        project_dir(a, name)
+        run_project(a, name, "up", "-d")
+        owner = acceptance.Stack(a, name)
+        owner.record_owner()
+        owner.record_resources()  # the ids of the volumes and networks this run made
+        saved = (a / ".acceptance-owner").read_text()
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 0 and listed(name) == ([], []), text
+        assert not (
+            a / ".acceptance-owner"
+        ).exists()  # a used record authorises nothing
+        # Someone else reuses the project name in another directory, and stops it.
+        project_dir(b, name)
+        run_project(b, name, "up", "-d")
+        run_project(b, name, "stop")
+        replacement = listed(name)
+        assert replacement[1]
+        attempted = []
+        real = acceptance.Stack.compose
+        monkeypatch.setattr(
+            acceptance.Stack,
+            "compose",
+            lambda self, *args, **kw: attempted.append(args) or real(self, *args, **kw),
+        )
+        # With the record gone, the old directory is refused.
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 1 and listed(name) == replacement
+        # Had a failed cleanup left the record, its ids are not the replacement's.
+        (a / ".acceptance-owner").write_text(saved)
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 1 and "not one" in text, text
+        assert not any("down" in call or "rm" in call for call in attempted)
+        assert listed(name) == replacement  # the replacement's volume survived
+    finally:
+        for directory in (a, b):
+            if directory.exists():
+                subprocess.run(
+                    ["docker", "compose", "-p", name]
+                    + ["-f", str(directory / "compose.yaml")]
+                    + ["down", "--volumes", "--remove-orphans"],
+                    capture_output=True, cwd=directory,
+                )  # fmt: skip
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_a_failed_cleanup_keeps_the_proof_so_the_owner_can_retry(tmp_path, monkeypatch):
+    name = f"acc-test-retry-{uuid.uuid4().hex[:6]}"
+    a = tmp_path / "a"
+    try:
+        project_dir(a, name)
+        run_project(a, name, "up", "-d")
+        stack = acceptance.Stack(a, name)
+        stack.record_owner()
+        stack.record_resources()
+        real = acceptance.Stack.compose
+
+        def failing(self, *args, **kw):
+            if args[:1] == ("down",):
+                return subprocess.CompletedProcess(args, 1, "", "")
+            return real(self, *args, **kw)
+
+        monkeypatch.setattr(acceptance.Stack, "compose", failing)
+        code, _ = acceptance.teardown_here(a, {})
+        assert code == 1 and (a / ".acceptance-owner").exists()
+        monkeypatch.setattr(acceptance.Stack, "compose", real)
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 0 and listed(name) == ([], []), text
+    finally:
+        subprocess.run(
+            ["docker", "compose", "-p", name, "-f", str(a / "compose.yaml")]
+            + ["down", "--volumes", "--remove-orphans"],
+            capture_output=True, cwd=a,
+        )  # fmt: skip
+
+
+def nested_setup_output(stack):
+    """What setup prints when it stops for the sign-in, run as acceptance runs it."""
+    program = (
+        "from implicity_api import setup;"
+        "setup.print_sign_in_needed(setup.hermes_model()['provider'])"
+    )
+    env = {**stack.env, "PYTHONPATH": str(SCRIPT.parents[1] / "api/src")}
+    return subprocess.run(
+        [sys.executable, "-c", program],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+
+
+COMMANDS = ("docker compose", "hermes auth add", "make acceptance-stack")
+COMMANDS += ("make acceptance-down", "--volumes")
+
+
+def test_nested_setup_run_by_acceptance_prints_no_executable_sign_in(tmp_path):
+    stack = retained(tmp_path)
+    out = nested_setup_output(stack)
+    assert (
+        "setup-status: sign-in-needed" in out
+    )  # the checkpoint still reaches the runner
+    assert not any(command in out for command in COMMANDS), out
+    # Run by a person, setup still tells them exactly what to run.
+    program = (
+        "from implicity_api import setup;setup.print_sign_in_needed('openai-codex')"
+    )
+    plain = subprocess.run(
+        [sys.executable, "-c", program],
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(API_SRC)},
+        capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    assert "docker compose exec hermes hermes auth add openai-codex" in plain
+
+
+def test_after_a_late_refusal_the_nested_setup_lines_are_clean_too(
+    tmp_path, monkeypatch, capsys
+):
+    stack = retained(tmp_path)
+    console = nested_setup_output(stack)  # streamed before any ownership decision
+    results = {"2 chat through Hermes": ("NEEDS A PERSON", stack.sign_in_message())}
+    monkeypatch.setattr(
+        stack, "may_remove", lambda: (False, "container c1 is elsewhere")
+    )
+    results = acceptance.close_out(stack, stack.directory, results, keep=True)
+    acceptance.report(results)
+    console += capsys.readouterr().out
+    assert not any(command in console for command in COMMANDS), console
+    assert "c1" in console
+
+
+def test_the_handoff_and_the_report_share_one_ownership_decision(tmp_path, capsys):
+    # The record is gone: the handoff refused it, and the report must agree.
+    stack = retained(tmp_path)
+    results = {"2 chat through Hermes": ("NEEDS A PERSON", stack.sign_in_message())}
+    assert stack.resume_command() in results["2 chat through Hermes"][1]
+    (stack.directory / ".acceptance-owner").unlink()
+    results = acceptance.close_out(stack, stack.directory, results, keep=True)
+    acceptance.report(results)
+    printed = capsys.readouterr().out
+    assert not any(command in printed for command in COMMANDS), printed
+    assert "ownership record" in printed
+
+
+def test_an_owned_stack_prints_the_pinned_instructions_once(tmp_path, capsys):
+    stack = retained(tmp_path)
+    results = {"2 chat through Hermes": ("NEEDS A PERSON", stack.sign_in_message())}
+    results = acceptance.close_out(stack, stack.directory, results, keep=True)
+    acceptance.report(results)
+    printed = capsys.readouterr().out
+    assert printed.count(stack.resume_command()) == 1
+    assert printed.count("auth add") == 1
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_acceptance_routes_to_the_ports_the_running_stack_published_not_a_later_shell(
+    tmp_path, monkeypatch
+):
+    name = f"acc-test-route-{uuid.uuid4().hex[:6]}"
+    started, later = (str(p) for p in acceptance.free_ports(2))
+    (tmp_path / "compose.yaml").write_text(PORT_FIXTURE)
+    (tmp_path / ".env.example").write_text("WEB_PORT=\n")
+    (tmp_path / ".env").write_text(
+        f"COMPOSE_PROJECT_NAME={name}\nWEB_PORT=${{SOME_SHELL_VAR}}\n"
+    )
+    monkeypatch.setenv("SOME_SHELL_VAR", started)
+    stack = acceptance.Stack(tmp_path, name)
+    try:
+        stack.compose("up", "-d", "--no-build", "--pull", "never")
+        monkeypatch.setenv("SOME_SHELL_VAR", later)  # a later shell, other values
+        values = acceptance.read_env(tmp_path / ".env")
+        assert values["WEB_PORT"] == later  # what dotenv alone would say now
+        wanted = {"WEB_PORT": ("sleeper", 80)}
+        resolved = acceptance.resolve_endpoints(stack, values, wanted)
+        assert resolved["WEB_PORT"] == started  # the port Docker really bound
+        with pytest.raises(RuntimeError, match="publishes no port"):
+            acceptance.resolve_endpoints(stack, values, {"WEB_PORT": ("sleeper", 81)})
+    finally:
+        stack.compose("down", "--volumes", "--remove-orphans", check=False)

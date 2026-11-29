@@ -486,6 +486,23 @@ def _configure_hermes() -> str:
     return wanted["provider"]
 
 
+def print_sign_in_needed(provider: str) -> None:
+    """Say the sign-in is the person's to do, and mark the checkpoint for acceptance.
+
+    A run that manages the stack sets IMPLICITY_SETUP_QUIET_SIGNIN and prints the
+    instruction itself once it knows the stack is its own; a person gets it here.
+    """
+    if os.environ.get("IMPLICITY_SETUP_QUIET_SIGNIN"):
+        print(f"Hermes sign-in to {provider} is required.")
+    else:
+        print(
+            f"Hermes sign-in to {provider} is required. Run "
+            f"`{hermes_sign_in_command(provider)}`, finish sign-in, then "
+            "run `make setup` again."
+        )
+    print("setup-status: sign-in-needed")
+
+
 def _setup() -> int:
     if not memory_sufficient(total_memory()):
         print(TOO_SMALL, file=sys.stderr)
@@ -556,12 +573,7 @@ def _setup() -> int:
 
     auth_status = _auth_status(provider)
     if auth_status == "logged-out":
-        print(
-            f"Hermes sign-in to {provider} is required. Run "
-            f"`{hermes_sign_in_command(provider)}`, finish sign-in, then "
-            "run `make setup` again."
-        )
-        print("setup-status: sign-in-needed")
+        print_sign_in_needed(provider)
         return 2
     if auth_status != "signed-in":
         print(

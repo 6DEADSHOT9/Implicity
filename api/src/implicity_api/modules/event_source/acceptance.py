@@ -93,6 +93,10 @@ SETUP_SCOPES = [
 Compose = Callable[..., str]
 
 
+# The event store's published port: its setting, its Compose service and the inner port.
+PUBLISHED = {"POSTHOG_PORT": ("posthog-proxy", 8000)}
+
+
 def port_setting(port: int) -> dict[str, str]:
     return {"POSTHOG_PORT": str(port)}
 
