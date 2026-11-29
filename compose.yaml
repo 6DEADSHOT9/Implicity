@@ -23,10 +23,12 @@ x-api-build: &api-build
     COPY api/alembic.ini api/alembic.ini
     COPY api/migrations/ api/migrations/
     COPY engine/python/pyproject.toml engine/python/pyproject.toml
+    COPY engine/demo/pyproject.toml engine/demo/pyproject.toml
     COPY contracts/python/ contracts/python/
     COPY contracts/generated/ contracts/generated/
     COPY api/src/ api/src/
     COPY engine/python/implicity_engine/ engine/python/implicity_engine/
+    COPY engine/demo/src/implicity_engine_demo/ engine/demo/src/implicity_engine_demo/
     RUN uv sync --all-packages --locked
     CMD ["sleep", "infinity"]
 
