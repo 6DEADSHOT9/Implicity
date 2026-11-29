@@ -134,19 +134,24 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
 }) {
   // Chat needs a session id for message storage even when event capture is off.
   // Use tab-only storage in that case so another page never finds an unsent session.
-  const active = enabled && !temporary && Boolean(import.meta.env.VITE_POSTHOG_API_KEY);
+  // A temporary chat never ends or replaces the captured session: the holder stays, and only the sink below is shut.
+  const active = enabled && Boolean(import.meta.env.VITE_POSTHOG_API_KEY);
   /** What session events go through; a no-op whenever this provider is not mounted and active. */
   const captureRef = useRef<SessionCapture>(() => false);
   const liveRef = useRef<SessionCapture>(() => false);
+  // A provider that starts temporary has no session yet; once there is one, a temporary chat keeps it.
+  const everStored = useRef(false);
+  if (!temporary) everStored.current = true;
+  const ready = everStored.current;
   const holder = useMemo(() => {
-    if (!active && !sessionRequired) return;
+    if (!ready || (!active && !sessionRequired)) return;
     const tab = safeStore(() => sessionStorage);
     if (!active) return createSessionHolder({ tab, shared: tab, lock: null, emit: (_event, _stamp, claim) => claim?.() ?? true });
     return createSessionHolder({
       tab, shared: safeStore(() => localStorage), top: window.top === window,
       emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim),
     });
-  }, [active, sessionRequired]);
+  }, [active, sessionRequired, ready]);
   const sink = useMemo<CaptureSink>(() => {
     if (!holder || !active) {
       captureRef.current = liveRef.current = () => false;
@@ -156,7 +161,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
     // Installed during render, because children's mount effects run before this provider's.
     captureRef.current = liveRef.current = capture;
     return (event, producer) => {
-      if (event.name === "session_started" || event.name === "session_ended") return;
+      if (temporary || event.name === "session_started" || event.name === "session_ended") return;
       holder.ensureActive();
       // One clock reading stamps the event and becomes the session's last event time.
       const at = Date.now();
@@ -164,7 +169,8 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
     };
   }, [holder, active, temporary, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
-    if (!holder) return;
+    // Not watched inside a temporary chat: its activity is not the session's, and its idle end waits.
+    if (!holder || temporary) return;
     captureRef.current = liveRef.current;
     const stop = watchSession(holder);
     return () => {
@@ -172,14 +178,17 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       // An end claim still waiting for its lock must not be marked sent by an unmounted provider.
       captureRef.current = () => false;
     };
-  }, [holder, sink]);
+  }, [holder, sink, temporary]);
+  // Messages of a temporary chat are stored under an id of their own, so they never join the captured session.
+  const temporaryId = useRef<string>(undefined);
   const sessionId = useMemo(() => {
+    if (temporary) return () => (temporaryId.current ??= crypto.randomUUID());
     if (!holder) return requireBrowserSession;
     return () => {
       holder.activity();
       return holder.id;
     };
-  }, [holder]);
+  }, [holder, temporary]);
   return <BrowserSessionContext.Provider value={sessionId}><CaptureProvider sink={sink}>{children}</CaptureProvider></BrowserSessionContext.Provider>;
 }
 

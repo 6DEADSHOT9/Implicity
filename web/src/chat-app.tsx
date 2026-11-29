@@ -14,7 +14,7 @@ import { copyShare, isMeaningfulDraft, lengthBucket } from "./registry/action-me
 
 type ConversationSummary = { id: string; title: string };
 type StoredMessage = { id: string; role: "user" | "assistant"; content: string };
-type Conversation = ConversationSummary & { messages: StoredMessage[] };
+type Conversation = ConversationSummary & { temporary?: boolean; messages: StoredMessage[] };
 type Quota = { state: "ok" | "near_limit" | "limited" | "unknown"; windows: { label: string; used_percent: number }[]; resets_at: string | null };
 
 function quotaLabel(quota: Quota) {
@@ -168,7 +168,7 @@ function ConversationChat({ conversation, temporary, onTemporaryChat, onQuotaRef
     <ChatHeader title={temporary ? "Temporary chat" : conversation.title} onOpenSettings={() => {}} />
     <div ref={listRef} onScroll={(event) => { const target = event.currentTarget; followLatest.current = target.scrollHeight - target.scrollTop - target.clientHeight < 80; }} className="min-h-0 flex-1 overflow-y-auto p-space-4">
       {temporary
-        ? <p role="note" className="mx-auto mb-space-3 w-full max-w-content text-sm">Nothing from it is recorded, remembered or used to adapt Implicity.</p>
+        ? <p role="note" className="mx-auto mb-space-3 w-full max-w-content text-sm">It isn't listed in your chats and sends no behaviour data.</p>
         : <div className="mx-auto mb-space-3 flex w-full max-w-content justify-end"><Button type="button" size="sm" variant="outline" onClick={onTemporaryChat}>Temporary chat</Button></div>}
       <ol aria-label="Conversation messages" className="mx-auto flex w-full max-w-content flex-col gap-space-4">
         {messages.map((message, index) => {
@@ -229,8 +229,10 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
 
   const openConversation = useCallback(async (id: string) => {
     try {
-      setConversation(await request<Conversation>(`/api/conversations/${id}`));
-      setTemporary(false);
+      const opened = await request<Conversation>(`/api/conversations/${id}`);
+      setConversation(opened);
+      // The server decides, so a temporary chat can never come back as an ordinary one.
+      setTemporary(opened.temporary === true);
       setConversationRevision((revision) => revision + 1);
       setError(false);
     } catch {
@@ -240,7 +242,9 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
 
   const newChat = useCallback(async (isTemporary = false) => {
     try {
-      const created = await request<ConversationSummary>("/api/conversations", { method: "POST" });
+      const created = await request<ConversationSummary>("/api/conversations", isTemporary
+        ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ temporary: true }) }
+        : { method: "POST" });
       // A temporary chat stays out of the list of chats.
       if (!isTemporary) setConversations((current) => [created, ...current.filter(({ id }) => id !== created.id)]);
       setTemporary(isTemporary);

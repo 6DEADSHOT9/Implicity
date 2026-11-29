@@ -77,6 +77,42 @@ describe("browser capture provider", () => {
     expect(await sent()).toEqual([]);
   });
 
+  it("keeps the session through a temporary chat: same id, no extra start, nothing sent inside it", async () => {
+    let messageSession = () => "";
+    function Id() { messageSession = useBrowserSessionId(); return null; }
+    const tree = (temporary: boolean) => <BrowserCaptureProvider registry={registry} temporary={temporary}><Probe /><Id /></BrowserCaptureProvider>;
+    const view = render(tree(false));
+    click();
+    const stored = messageSession();
+    view.rerender(tree(true));
+    click();
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    // A message sent inside it is stored under its own id, never the captured session's.
+    expect(messageSession()).not.toBe(stored);
+    view.rerender(tree(false));
+    click();
+    const events = await sent();
+    expect(events.map(({ name }) => name)).toEqual(["session_started", "search_used", "search_used"]);
+    expect(new Set(events.map(({ session_id }) => session_id)).size).toBe(1);
+    expect(messageSession()).toBe(events[0].session_id);
+  });
+
+  it("does not count time in a temporary chat as activity", async () => {
+    const tree = (temporary: boolean) => <BrowserCaptureProvider registry={registry} temporary={temporary}><Probe /></BrowserCaptureProvider>;
+    const view = render(tree(false));
+    click();
+    view.rerender(tree(true));
+    for (let minute = 0; minute < idle / 60000 + 1; minute += 1) {
+      act(() => { window.dispatchEvent(new Event("pointerdown")); vi.advanceTimersByTime(60000); });
+    }
+    expect((await sent()).map(({ name }) => name)).toEqual(["session_started", "search_used"]);
+    view.rerender(tree(false));
+    click();
+    const events = await sent();
+    expect(events.map(({ name }) => name)).toEqual(["session_started", "search_used", "session_ended", "session_started", "search_used"]);
+    expectNothingAfterEnd(events);
+  });
+
   it("sends nothing when capture is turned off, as the gallery does unless it opts in", async () => {
     mount({ enabled: false });
     click();

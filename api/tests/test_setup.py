@@ -740,6 +740,10 @@ def test_provider_setup_lives_in_event_source():
 def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path):
     example = Path(__file__).parents[2] / ".env.example"
     env = tmp_path / ".env"
-    first = setup.ensure_env(env, example)["IMPLICITY_PASSCODE"]
+    values = setup.ensure_env(env, example)
+    first = values["IMPLICITY_PASSCODE"]
     assert len(first) >= 32 and not first.startswith("replace-with-")
+    # The proxy's secret is its own, never the passcode.
+    assert len(values["IMPLICITY_PROXY_SECRET"]) >= 32
+    assert values["IMPLICITY_PROXY_SECRET"] != first
     assert setup.ensure_env(env, example)["IMPLICITY_PASSCODE"] == first

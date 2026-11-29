@@ -18,16 +18,23 @@ def _loopback(host: str | None) -> bool:
     return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
-def _from_this_machine(scope: Scope) -> bool:
-    client = scope.get("client")
-    if not client or not _loopback(client[0]):
+def _header(scope: Scope, wanted: bytes) -> str | None:
+    values = [v.decode("latin-1") for n, v in scope["headers"] if n == wanted]
+    return ", ".join(values) if values else None
+
+
+def _from_this_machine(scope: Scope, proxy_secret: str | None) -> bool:
+    forwarded = _header(scope, b"x-forwarded-for")
+    if forwarded is None:
+        client = scope.get("client")
+        return bool(client) and _loopback(client[0])
+    # A proxy names the real caller. It is believed only when it proves who it is.
+    given = _header(scope, b"x-implicity-proxy-secret") or ""
+    if not proxy_secret or not hmac.compare_digest(
+        given.encode(), proxy_secret.encode()
+    ):
         return False
-    # A proxy on this machine (the dev server) names the real caller.
-    # Only a loopback peer is believed.
-    for name, value in reversed(scope["headers"]):
-        if name == b"x-forwarded-for":
-            return _loopback(value.decode("latin-1").split(",")[-1].strip())
-    return True
+    return _loopback(forwarded.split(",")[-1].strip())
 
 
 def _passcode_given(scope: Scope, passcode: str) -> bool:
@@ -48,12 +55,17 @@ def _passcode_given(scope: Scope, passcode: str) -> bool:
 class RequireDevicePasscode:
     """Open from this machine; other devices send the passcode as the Basic password."""
 
-    def __init__(self, app: ASGIApp, passcode: str | None):
+    def __init__(
+        self, app: ASGIApp, passcode: str | None, proxy_secret: str | None = None
+    ):
         self.app = app
         self.passcode = passcode
+        self.proxy_secret = proxy_secret
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] not in ("http", "websocket") or _from_this_machine(scope):
+        if scope["type"] not in ("http", "websocket") or _from_this_machine(
+            scope, self.proxy_secret
+        ):
             return await self.app(scope, receive, send)
         if scope["path"].startswith(OPEN_PATHS) or (
             self.passcode and _passcode_given(scope, self.passcode)

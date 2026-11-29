@@ -44,6 +44,10 @@ services:
       VITE_POSTHOG_HOST: ${VITE_POSTHOG_HOST:-http://127.0.0.1:${POSTHOG_PORT:-18000}}
       VITE_GALLERY_CAPTURE_ENABLED: ${VITE_GALLERY_CAPTURE_ENABLED:-false}
       VITE_API_TARGET: http://api-development:8000
+      IMPLICITY_PROXY_SECRET: ${IMPLICITY_PROXY_SECRET:-}
+      # True only because the port below is published on this machine's loopback alone. Remove it
+      # before publishing the port to the network, or every device looks like this machine.
+      IMPLICITY_PROXY_PUBLISHED_ON_HOST_ONLY: "true"
     command: ["pnpm", "--filter", "@implicity/web", "dev", "--host", "0.0.0.0"]
     ports:
       - "127.0.0.1:${WEB_PORT:-5173}:5173"
@@ -78,6 +82,7 @@ services:
       MCP_ALLOWED_HOSTS: api-development:8000
       HERMES_API_KEY: ${HERMES_API_KEY:?Set HERMES_API_KEY in .env}
       IMPLICITY_PASSCODE: ${IMPLICITY_PASSCODE:-}
+      IMPLICITY_PROXY_SECRET: ${IMPLICITY_PROXY_SECRET:-}
       TZ: ${TZ:-UTC}
     volumes:
       - ./api/src:/workspace/api/src
@@ -98,6 +103,7 @@ services:
       MCP_ALLOWED_HOSTS: api-production:8000
       HERMES_API_KEY: ${HERMES_API_KEY:?Set HERMES_API_KEY in .env}
       IMPLICITY_PASSCODE: ${IMPLICITY_PASSCODE:-}
+      IMPLICITY_PROXY_SECRET: ${IMPLICITY_PROXY_SECRET:-}
       TZ: ${TZ:-UTC}
     networks: [app]
     healthcheck:

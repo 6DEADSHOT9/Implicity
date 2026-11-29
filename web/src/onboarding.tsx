@@ -8,7 +8,7 @@ export const CONSENT_KEY = "implicity.consent";
 export type Consent = { memory: boolean; deleted_drafts: boolean; state_inference: boolean };
 const switches: { id: keyof Consent; label: string; line: string }[] = [
   { id: "memory", label: "Memory", line: "Remember what matters from your chats, so answers fit you." },
-  { id: "deleted_drafts", label: "Deleted drafts", line: "Read the messages you start and then delete, to understand what you were reaching for." },
+  { id: "deleted_drafts", label: "Deleted drafts", line: "Read the messages you start and then delete, to understand what you were reaching for. Their text is sent to the remote model with that turn." },
   { id: "state_inference", label: "State inference", line: "Notice from how you type and read when you are rushed or tired, and adapt to it." },
 ];
 
@@ -22,18 +22,25 @@ export function loadConsent(): Consent | undefined {
   }
 }
 
+/** Whether the choices were kept. Onboarding is not complete until they are. */
 function saveConsent(consent: Consent) {
-  try { localStorage.setItem(CONSENT_KEY, JSON.stringify(consent)); } catch { /* asked again next time */ }
+  try {
+    localStorage.setItem(CONSENT_KEY, JSON.stringify(consent));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function Onboarding({ onDone }: { onDone: (consent: Consent) => void }) {
   const [step, setStep] = useState<"intro" | "consent">("intro");
   const [consent, setConsent] = useState<Consent>({ memory: true, deleted_drafts: true, state_inference: true });
+  const [failed, setFailed] = useState(false);
   const prefix = useId();
   return <main className="flex h-full min-h-0 items-center justify-center overflow-y-auto p-space-4">
     {step === "intro"
       ? <Card className="w-full max-w-content">
-        <CardHeader><CardTitle><h1 className="text-heading-2 font-semibold">Welcome to Implicity</h1></CardTitle><CardDescription>A chat that adapts to you. It learns from what you do as well as what you say, and everything it learns stays on this machine.</CardDescription></CardHeader>
+        <CardHeader><CardTitle><h1 className="text-heading-2 font-semibold">Welcome to Implicity</h1></CardTitle><CardDescription>A chat that adapts to you. It learns from what you do as well as what you say, and what it learns is stored on this machine.</CardDescription></CardHeader>
         <CardFooter><Button type="button" onClick={() => setStep("consent")}>Continue</Button></CardFooter>
       </Card>
       : <Card className="w-full max-w-content">
@@ -45,7 +52,7 @@ export function Onboarding({ onDone }: { onDone: (consent: Consent) => void }) {
           </div>)}
           <p className="break-words text-sm">A typing profile is kept: how you type, never what you type.</p>
         </CardContent>
-        <CardFooter><Button type="button" onClick={() => { saveConsent(consent); onDone(consent); }}>Start</Button></CardFooter>
+        <CardFooter><div className="flex min-w-0 flex-col gap-space-2">{failed && <p role="alert" className="break-words text-sm text-destructive">Your choices could not be saved. Try again.</p>}<Button type="button" onClick={() => { if (saveConsent(consent)) onDone(consent); else setFailed(true); }}>Start</Button></div></CardFooter>
       </Card>}
   </main>;
 }

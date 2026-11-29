@@ -13,6 +13,16 @@ def client(address, passcode=PASSCODE, **kwargs):
     return TestClient(create_app(passcode=passcode), client=address, **kwargs)
 
 
+PROXY = ("172.18.0.3", 50000)
+SECRET = "proxy-shared-secret"
+
+
+def proxied(address, secret=SECRET, **kwargs):
+    return TestClient(
+        create_app(passcode=PASSCODE, proxy_secret=SECRET), client=PROXY, **kwargs
+    ), {"X-Implicity-Proxy-Secret": secret, "X-Forwarded-For": address}
+
+
 def basic(passcode, user=""):
     token = base64.b64encode(f"{user}:{passcode}".encode()).decode()
     return {"Authorization": f"Basic {token}"}
@@ -52,17 +62,16 @@ def test_without_a_configured_passcode_other_devices_are_always_refused():
         assert local.get("/health").status_code == 200
 
 
-def test_a_proxy_on_the_machine_does_not_make_other_devices_local():
+def test_a_forwarded_address_is_not_believed_without_the_proxy_secret():
     forwarded = {"X-Forwarded-For": OTHER_DEVICE[0]}
     with client(LOCAL) as proxy:
         assert proxy.get("/health", headers=forwarded).status_code == 401
-        assert (
-            proxy.get("/health", headers={**forwarded, **basic(PASSCODE)}).status_code
-            == 200
-        )
+        with_passcode = {**forwarded, **basic(PASSCODE)}
+        assert proxy.get("/health", headers=with_passcode).status_code == 200
+        # Naming a local caller is not believed without the proxy secret.
         assert (
             proxy.get("/health", headers={"X-Forwarded-For": "127.0.0.1"}).status_code
-            == 200
+            == 401
         )
 
 
@@ -74,12 +83,19 @@ def test_another_device_cannot_claim_to_be_local_by_header():
         )
 
 
-def test_the_passcode_is_never_logged(caplog):
+def test_the_passcode_is_never_logged_in_any_form(caplog):
     with caplog.at_level(logging.DEBUG), client(OTHER_DEVICE) as remote:
-        remote.get("/health", headers=basic("wrong-guess"))
-        remote.get("/health", headers=basic(PASSCODE))
-    assert PASSCODE not in caplog.text
-    assert "wrong-guess" not in caplog.text
+        for given in ("wrong-guess", PASSCODE):
+            remote.get("/health", headers=basic(given))
+            remote.get("/health", headers=basic(given, "me"))
+    secrets = [PASSCODE, "wrong-guess"]
+    # The Authorization value carries a reversible copy of the passcode.
+    secrets += [
+        basic(given, user)["Authorization"] for given in secrets for user in ("", "me")
+    ]
+    secrets += [value.split(" ")[1] for value in secrets if value.startswith("Basic ")]
+    for secret in secrets:
+        assert secret not in caplog.text
 
 
 def test_the_passcode_comes_from_the_environment(monkeypatch):
@@ -92,3 +108,58 @@ def test_the_passcode_comes_from_the_environment(monkeypatch):
 def test_hermes_reaches_the_tool_server_without_the_passcode():
     with client(OTHER_DEVICE) as remote:
         assert remote.get("/mcp").status_code != 401
+
+
+def test_the_machine_itself_is_open_through_the_authenticated_proxy():
+    proxy, headers = proxied("127.0.0.1")
+    with proxy:
+        assert proxy.get("/health", headers=headers).status_code == 200
+    proxy, headers = proxied("::1")
+    with proxy:
+        assert proxy.get("/health", headers=headers).status_code == 200
+
+
+def test_another_device_through_the_authenticated_proxy_needs_the_passcode():
+    proxy, headers = proxied(OTHER_DEVICE[0])
+    with proxy:
+        assert proxy.get("/health", headers=headers).status_code == 401
+        assert (
+            proxy.get("/health", headers={**headers, **basic("x")}).status_code == 401
+        )
+        assert (
+            proxy.get("/health", headers={**headers, **basic(PASSCODE)}).status_code
+            == 200
+        )
+
+
+def test_the_proxy_hop_is_trusted_only_with_the_right_secret():
+    for secret in ("wrong", ""):
+        proxy, headers = proxied("127.0.0.1", secret=secret)
+        with proxy:
+            assert proxy.get("/health", headers=headers).status_code == 401
+    # Without any forwarded address the proxy's own address is what counts.
+    with TestClient(
+        create_app(passcode=PASSCODE, proxy_secret=SECRET), client=PROXY
+    ) as plain:
+        headers = {"X-Implicity-Proxy-Secret": SECRET}
+        assert plain.get("/health", headers=headers).status_code == 401
+
+
+def test_an_unset_proxy_secret_trusts_no_proxy():
+    with TestClient(create_app(passcode=PASSCODE), client=PROXY) as proxy:
+        headers = {"X-Implicity-Proxy-Secret": "", "X-Forwarded-For": "127.0.0.1"}
+        assert proxy.get("/health", headers=headers).status_code == 401
+
+
+def test_the_proxy_secret_comes_from_the_environment_and_is_never_logged(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("IMPLICITY_PROXY_SECRET", SECRET)
+    headers = {"X-Implicity-Proxy-Secret": SECRET, "X-Forwarded-For": "127.0.0.1"}
+    with (
+        caplog.at_level(logging.DEBUG),
+        TestClient(create_app(passcode=PASSCODE), client=PROXY) as proxy,
+    ):
+        assert proxy.get("/health", headers=headers).status_code == 200
+        proxy.get("/health", headers={**headers, "X-Implicity-Proxy-Secret": "bad"})
+    assert SECRET not in caplog.text

@@ -134,8 +134,10 @@ def create_app(
     chat_agent=None,
     app_store_override=None,
     passcode: str | None = None,
+    proxy_secret: str | None = None,
 ) -> FastAPI:
     passcode = passcode or os.getenv("IMPLICITY_PASSCODE")
+    proxy_secret = proxy_secret or os.getenv("IMPLICITY_PROXY_SECRET")
     if allowed_hosts is None:
         allowed_hosts = os.getenv(
             "MCP_ALLOWED_HOSTS", "localhost:*,127.0.0.1:*,[::1]:*"
@@ -193,7 +195,9 @@ def create_app(
                 mcp_start = None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(RequireDevicePasscode, passcode=passcode)
+    app.add_middleware(
+        RequireDevicePasscode, passcode=passcode, proxy_secret=proxy_secret
+    )
     agent = chat_agent
     conversation_store = app_store_override
 
@@ -222,10 +226,15 @@ def create_app(
         return asdict(get_agent().quota())
 
     @app.post("/api/conversations")
-    def new_conversation() -> dict:
+    def new_conversation(body: dict | None = None) -> dict:
         from implicity_api.modules.app.chat import create_conversation
 
-        conversation = create_conversation(get_conversation_store())
+        temporary = (body or {}).get("temporary", False)
+        if not isinstance(temporary, bool):
+            raise HTTPException(status_code=422, detail="temporary must be a boolean")
+        conversation = create_conversation(
+            get_conversation_store(), temporary=temporary
+        )
         get_agent().start_conversation(conversation.id)
         return {"id": conversation.id, **conversation.data}
 

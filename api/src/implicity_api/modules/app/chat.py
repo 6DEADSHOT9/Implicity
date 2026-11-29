@@ -5,20 +5,29 @@ from implicity_api.models.app import Conversation, Message
 from implicity_api.modules.app import store
 
 
-def create_conversation(app_store=store, now=None) -> Conversation:
+def create_conversation(
+    app_store=store, now=None, temporary: bool = False
+) -> Conversation:
     conversation_id = str(uuid4())
     created_at = (now or datetime.now(timezone.utc)).isoformat()
     return app_store.insert(
         Conversation(
             id=conversation_id,
             session_id=conversation_id,
-            data={"title": "New chat", "created_at": created_at},
+            data={
+                "title": "New chat",
+                "created_at": created_at,
+                **({"temporary": True} if temporary else {}),
+            },
         )
     )
 
 
 def list_conversations(app_store=store) -> list[dict]:
-    rows = app_store.list(Conversation)
+    # A temporary chat stays out of history, on every device.
+    rows = [
+        row for row in app_store.list(Conversation) if not row.data.get("temporary")
+    ]
     rows.sort(key=lambda row: row.data["created_at"], reverse=True)
     return [{"id": row.id, **row.data} for row in rows]
 

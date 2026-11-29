@@ -111,9 +111,12 @@ test("a temporary chat sends no event, then events resume in a stored chat", asy
   const temporary = "550e8400-e29b-41d4-a716-446655440052";
   const events = await watchEvents(context);
   await stubConversations(page);
-  await page.route("**/api/conversations", (route) => route.request().method() === "POST"
-    ? route.fulfill({ json: { id: temporary, title: "New chat" } })
-    : route.fallback());
+  const created: unknown[] = [];
+  await page.route("**/api/conversations", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    created.push(route.request().postDataJSON());
+    return route.fulfill({ json: { id: temporary, title: "New chat", temporary: true } });
+  });
   await page.route("**/api/chat", (route) => route.fulfill({
     status: 200, headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" },
     body: [
@@ -141,6 +144,11 @@ test("a temporary chat sends no event, then events resume in a stored chat", asy
   // Between leaving the first chat and entering the second, the temporary chat sent nothing.
   expect(names.slice(names.indexOf("conversation_ended"))).toEqual(expect.not.arrayContaining(["message_sent", "draft_deleted", "answer_shown"]));
   expect(events.some(({ properties }) => properties.conversation_id === temporary)).toBe(false);
+  expect(created).toEqual([{ temporary: true }]);
+  // Going into a temporary chat and back is one session: same id, one start.
+  const started = events.filter(({ event }) => event === "conversation_started");
+  expect(started[1].properties.session_id).toBe(started[0].properties.session_id);
+  expect(events.filter(({ event }) => event === "session_started")).toHaveLength(1);
   expect(names.slice(names.indexOf("conversation_ended")).filter((name) => name !== "component_shown" && name !== "component_seen")).toEqual(["conversation_ended", "conversation_started"]);
 });
 

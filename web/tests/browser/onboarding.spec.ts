@@ -9,6 +9,8 @@ test("first run shows the intro and the consent screen once, then the chat", asy
   const switches = page.getByRole("switch");
   await expect(switches).toHaveCount(3);
   for (const item of await switches.all()) await expect(item).toBeChecked();
+  // It asks nothing else: the whole set of controls is the three switches and Start.
+  expect(await page.locator("button, input, select, textarea, a[href], [tabindex]").evaluateAll((controls) => controls.map((control) => control.getAttribute("role") ?? control.tagName.toLowerCase()))).toEqual(["switch", "switch", "switch", "button"]);
   await expect(page.getByText("A typing profile is kept")).toBeVisible();
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("heading", { name: "Implicity", exact: true })).toBeVisible();
