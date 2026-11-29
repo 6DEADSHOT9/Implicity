@@ -253,7 +253,12 @@ def problems(
         declared = vocabulary.get(component)
         if component is not None and declared is None:
             found.append(f"{event}: component {component!r} is not declared")
-        elif declared is not None:
+        elif declared is None:
+            # The wrapper rejects a slot or default state with no component to own it.
+            for field in ("slot", "default_state"):
+                if field in sent:
+                    found.append(f"{event}: {field} {sent[field]!r} has no component")
+        else:
             for field, key in (("slot", "slots"), ("default_state", "default_states")):
                 if sent.get(field) not in (None, *declared[key]):
                     found.append(

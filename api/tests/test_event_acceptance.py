@@ -342,3 +342,18 @@ def test_the_vocabulary_comes_from_the_registry_not_a_list_in_the_check():
     assert "AppShell" in VOCABULARY and "main" in VOCABULARY["AppShell"]["slots"]
     assert "copy_answer" in VOCABULARY["ShortcutChips"]["commands"]
     assert VOCABULARY["Nudge"]["default_states"] == ["prompt"]
+
+
+def test_a_slot_or_default_state_with_no_owning_component_fails():
+    # The capture wrapper rejects these (web/src/registry/capture.tsx), so the check must.
+    ownerless = copy.deepcopy(SAMPLE["message_sent"])
+    for field, value in (("slot", "private_report"), ("default_state", "default")):
+        bad = ownerless | {field: value}
+        found = check(flow() + [{"event": "message_sent", "properties": bad}])
+        assert any(field in line and "no component" in line for line in found), found
+    unknown = ownerless | {"slot": "main", "component": "Bogus"}
+    found = check(flow() + [{"event": "message_sent", "properties": unknown}])
+    assert any("Bogus" in line for line in found)
+    declared = copy.deepcopy(SAMPLE["component_seen"]) | {"slot": "main"}
+    declared |= {"component": "AppShell"}
+    assert check(flow() + [{"event": "component_seen", "properties": declared}]) == []
