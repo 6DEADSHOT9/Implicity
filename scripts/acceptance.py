@@ -393,25 +393,29 @@ def browser(directory: Path, spec: str, env: dict[str, str]) -> tuple[str, str]:
 
 
 def check_events(stack: Stack, values: dict[str, str], web: str):
-    """Check 4: a real chat's events reach the stack's event store, and hold no content."""
-    store = events.connect(values)
-    if store is None:
-        return HUMAN, events.KEY_NEEDED
-    client, project = store
+    """Check 4: a real chat's events reach the stack's event store, and hold no content.
+
+    The run reads the events back with a query-only key made for it and deleted before
+    it ends, on success and on failure; the stack ends with the keys it started with.
+    """
+    compose = lambda *args, **kw: stack.compose(*args, capture_output=True, **kw).stdout  # noqa: E731
     run_file = Path(tempfile.mkdtemp(prefix="implicity-run-")) / "run.json"
-    status, tail = browser(
-        stack.directory, "events",
-        {"ACCEPTANCE_WEB_URL": web, "ACCEPTANCE_RUN_FILE": str(run_file), "ACCEPTANCE_TYPED": TYPED[0]},
-    )  # fmt: skip
-    if status != PASS or not run_file.exists():
-        return FAIL, tail
-    run = json.loads(run_file.read_text())
     try:
-        stored, found = events.wait_for_events(
-            client, project, run["sessionId"], conversation_id=run["conversationId"],
-            completed_reply=run["completedReply"], typed=TYPED + run.get("shown", []),
-        )  # fmt: skip
-    except Exception as error:  # the event store, its API or the network
+        with events.scoped_query_client(compose, values) as (client, project):
+            status, tail = browser(
+                stack.directory, "events",
+                {"ACCEPTANCE_WEB_URL": web, "ACCEPTANCE_RUN_FILE": str(run_file), "ACCEPTANCE_TYPED": TYPED[0]},
+            )  # fmt: skip
+            if status != PASS or not run_file.exists():
+                return FAIL, tail
+            run = json.loads(run_file.read_text())
+            stored, found = events.wait_for_events(
+                client, project, run["sessionId"], conversation_id=run["conversationId"],
+                completed_reply=run["completedReply"], typed=TYPED + run.get("shown", []),
+            )  # fmt: skip
+    except (
+        Exception
+    ) as error:  # the event store, its API, the network or the key's removal
         return (
             FAIL,
             f"could not read the stored events: {type(error).__name__}: {error}",
@@ -426,7 +430,7 @@ def check_events(stack: Stack, values: dict[str, str], web: str):
     )
     return (
         PASS,
-        f"{len(stored)} stored events for this run's own session {reply}, all within the contract: {names}",
+        f"{len(stored)} stored events for this run's own session {reply}, all within the contract: {names}; query key removed",
     )
 
 
@@ -452,7 +456,9 @@ def setup_outcome(output: str) -> str | None:
 
 
 def check_setup(stack, bootstrap) -> tuple[str, str]:
-    """Check 1: setup brings the whole stack up, stops only where it says, and is safe to repeat.
+    """Check 1 passes when a repeat `make setup` leaves every service healthy and changes nothing.
+
+    Setup is the one command; its first run stops for the two things only a person can do.
 
     `stack` provides make_setup(), healthy() and snapshot(); `bootstrap()` does what a person does
     between the first two runs. A stop counts only when setup names it, so a failing recipe that
@@ -526,7 +532,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
     def bootstrap():
         entries = events.new_account_with_key(
             lambda *args, **kw: stack.compose(*args, capture_output=True, **kw).stdout,
-            events.SETUP_SCOPES + events.QUERY_SCOPES,
+            events.SETUP_SCOPES,
         )
         with (clone / ".env").open("a") as stream:
             stream.writelines(f"{k}={v}\n" for k, v in entries.items())

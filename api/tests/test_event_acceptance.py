@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -131,3 +132,52 @@ def test_waiting_ends_at_once_on_a_contract_break_and_at_the_deadline_when_missi
         pause=0,
     )
     assert found == ["missing message_sent for this run's own chat"]
+
+
+class Shell:
+    """The event store's own Python shell, reduced to the personal keys it holds."""
+
+    def __init__(self, keys=("k0", "k1"), delete_works=True):
+        self.keys, self.scopes, self.delete_works = list(keys), [], delete_works
+        self.counter = 0
+
+    def __call__(self, *args, input=""):
+        if "objects.create" in input:
+            self.counter += 1
+            self.keys.append(f"made{self.counter}")
+            self.scopes.append(
+                re.search(r"scopes=(\[.*?\])", input.replace("\n", " "))[1]
+            )
+            return f"ACCEPTANCE_KEY=phx_secret\nACCEPTANCE_KEY_ID=made{self.counter}\n"
+        if "objects.filter" in input:
+            if self.delete_works:
+                self.keys.remove(re.search(r"id='(.*?)'", input)[1])
+            return ""
+        return "ACCEPTANCE_KEYS=" + ",".join(sorted(self.keys)) + "\n"
+
+
+VALUES = {"POSTHOG_PROJECT_ID": "7", "POSTHOG_PORT": "18999"}
+
+
+def test_a_query_only_key_is_made_for_the_run_and_deleted_after_it_passes():
+    shell = Shell()
+    with acceptance.scoped_query_client(shell, VALUES) as (client, project):
+        assert shell.keys == ["k0", "k1", "made1"]
+        assert project == 7 and client.base_url == "http://127.0.0.1:18999"
+    assert shell.keys == ["k0", "k1"]
+    assert shell.scopes == ["['query:read']"]
+
+
+def test_the_key_is_deleted_when_the_run_fails():
+    shell = Shell()
+    with pytest.raises(ZeroDivisionError):
+        with acceptance.scoped_query_client(shell, VALUES):
+            1 / 0
+    assert shell.keys == ["k0", "k1"]
+
+
+def test_a_key_that_cannot_be_deleted_is_an_error_not_a_silent_leftover():
+    shell = Shell(delete_works=False)
+    with pytest.raises(RuntimeError, match="was not removed"):
+        with acceptance.scoped_query_client(shell, VALUES):
+            pass

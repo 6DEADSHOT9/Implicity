@@ -7,6 +7,7 @@ The run reads back the events a real browser sent and checks them against the co
 import json
 import re
 import time
+from contextlib import contextmanager
 from typing import Callable
 
 from implicity_contracts.codec import SCHEMA
@@ -38,52 +39,85 @@ from posthog.models.utils import (
     generate_random_token_personal, hash_key_value, mask_key_value)
 
 key = generate_random_token_personal()
-PersonalAPIKey.objects.create(user=user, team=team, label=%r, scopes=%r,
+made = PersonalAPIKey.objects.create(user=user, team=team, label=%r, scopes=%r,
     secure_value=hash_key_value(key), mask_value=mask_key_value(key))
 print("ACCEPTANCE_KEY=" + key)
+print("ACCEPTANCE_KEY_ID=" + str(made.id))
 """
+EXISTING_ACCOUNT = """
+from posthog.models import Team
 
+team = Team.objects.get(id=%d)
+user = team.organization.members.first()
+"""
+LIST_KEYS = """
+from posthog.models.personal_api_key import PersonalAPIKey
 
-QUERY_KEY = "ACCEPTANCE_QUERY_KEY"
-KEY_NEEDED = (
-    f"Reading stored events needs a key that can query them. Create a personal API key "
-    f"with the {QUERY_SCOPES[0]} scope in the event store, put it in .env as "
-    f"{QUERY_KEY}, then run make acceptance-stack."
-)
+ids = sorted(str(i) for i in PersonalAPIKey.objects.values_list("id", flat=True))
+print("ACCEPTANCE_KEYS=" + ",".join(ids))
+"""
+DELETE_KEY = """
+from posthog.models.personal_api_key import PersonalAPIKey
+
+PersonalAPIKey.objects.filter(id=%r).delete()
+"""
+SETUP_SCOPES = [
+    "project:read", "project:write", "endpoint:read", "endpoint:write",
+    "insight_variable:read", "insight_variable:write",
+]  # fmt: skip
+Compose = Callable[..., str]
 
 
 def port_setting(port: int) -> dict[str, str]:
     return {"POSTHOG_PORT": str(port)}
 
 
-def new_account_with_key(compose: Callable[..., str], scopes: list[str]) -> dict:
+def _shell(compose: Compose, script: str) -> str:
+    return compose(
+        "exec", "-T", "posthog", "python", "manage.py", "shell", input=script
+    )
+
+
+def new_account_with_key(compose: Compose, scopes: list[str]) -> dict:
     """The one-time account and personal key a person makes in the store's own UI.
 
-    Only for a stack this run created. One key serves setup and the later reads, so a
-    run adds exactly one. `compose` runs a Compose command and returns its output.
-    Returns the .env entries that hold the key.
+    Only for a stack this run created, where the key is the one setup needs. `compose`
+    runs a Compose command and returns its output. Returns the .env entry for the key.
     """
-    out = compose(
-        "exec", "-T", "posthog", "python", "manage.py", "shell",
-        input=ACCOUNT + MINT_KEY % ("Acceptance", scopes),
-    )  # fmt: skip
+    out = _shell(compose, ACCOUNT + MINT_KEY % ("Acceptance setup", scopes))
+    return {"POSTHOG_PERSONAL_API_KEY": re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]}
+
+
+def key_ids(compose: Compose) -> list[str]:
+    out = _shell(compose, LIST_KEYS)
+    return [i for i in re.search(r"ACCEPTANCE_KEYS=(\S*)", out)[1].split(",") if i]
+
+
+@contextmanager
+def scoped_query_client(compose: Compose, values: dict[str, str]):
+    """A client holding a key that can only query, made now and deleted on the way out.
+
+    On any stack, one this run made or a reused one: the key is created for the run and
+    deleted before it ends, whether the block passes, fails or raises. The stack must
+    end with exactly the keys it started with, and a leftover key is an error.
+    """
+    project = int(values["POSTHOG_PROJECT_ID"])
+    before = key_ids(compose)
+    out = _shell(
+        compose,
+        EXISTING_ACCOUNT % project + MINT_KEY % ("Acceptance query", QUERY_SCOPES),
+    )
     key = re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
-    return {"POSTHOG_PERSONAL_API_KEY": key, QUERY_KEY: key}
-
-
-SETUP_SCOPES = [
-    "project:read", "project:write", "endpoint:read", "endpoint:write",
-    "insight_variable:read", "insight_variable:write",
-]  # fmt: skip
-
-
-def connect(values: dict[str, str]) -> tuple[PostHog, int] | None:
-    """The event store for a stack's .env values, or None without a query key."""
-    key = values.get(QUERY_KEY)
-    if not key:
-        return None
+    made = re.search(r"ACCEPTANCE_KEY_ID=(\S+)", out)[1]
     base = f"http://127.0.0.1:{values.get('POSTHOG_PORT', '18000')}"
-    return PostHog(base, key), int(values["POSTHOG_PROJECT_ID"])
+    try:
+        yield PostHog(base, key), project
+    finally:
+        _shell(compose, DELETE_KEY % made)
+        if key_ids(compose) != before:
+            raise RuntimeError(
+                "the acceptance query key was not removed from the stack"
+            )
 
 
 def stored_events(client: PostHog, project_id: int, session_id: str) -> list[dict]:

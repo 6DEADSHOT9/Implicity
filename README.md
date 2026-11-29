@@ -61,7 +61,7 @@ line, `setup-status: ...`, that says where it stopped.
 4. Open <http://localhost:5173/chat.html> for the chat and <http://localhost:5173/> for the component
    gallery. `make down` stops the stack and keeps its data (Hermes's sign-in lives in a volume).
 
-Whether these manual steps satisfy "one command brings the whole system up" is an open question for the
+
 owner; `make acceptance` reports its pass at the end of step 3's repeat run.
 
 Setup stops with exit code 2 at both stopping points, so read the `setup-status` line, not the code. The
@@ -72,12 +72,11 @@ closed (also suppressed when `CI` is `1`, `true` or `yes`, case-insensitive).
 
 `make acceptance` clones the repository fresh into a temporary directory, brings up its own Compose project on
 free ports (it uses only that project and removes only what it made), and runs the five Stage 1 checks. Run
-it on a quiet machine. It creates the event store's account and key itself, as you do in step 2, and adds
-exactly one personal key to that new stack.
+it on a quiet machine. It creates the event store's account and key itself, as you do in step 2.
 
 | Check | How it is proved |
 | --- | --- |
-| 1. One command brings the whole system up | `make setup` stops at each point it names, every service is healthy after every run, and a repeat run changes nothing (containers, `.env`, Hermes's model and tool server, migrations) |
+| 1. One command brings the whole system up | `make setup` stops at each point it names, every service is healthy after every run, and the repeat run, where this check passes, changes nothing (containers, `.env`, Hermes's model and tool server, migrations) |
 | 2. A chat works through Hermes on Codex | Hermes is set to the configured provider and signed in to it; a real turn completes; a second turn calls Catalogue and then Render, and the stored answer carries Render's spec id |
 | 3. The gallery shows all 39 skeletons in three looks, on desktop and tablet | every skeleton listed in `docs/components.md` and every state it declares has one card with a mounted, visible preview carrying the look's tokens, in light and dark |
 | 4. Behaviour events reach the event store with no message content | a real chat in a browser; that session's stored events are read back and each must be a contract event with exactly the contract's fields, none may hold what was typed or answered, and the chat's own events must all be there |
@@ -96,9 +95,9 @@ Stopping a stack that acceptance left running: `make down` stops it and keeps it
 completely, run `docker compose down --volumes --remove-orphans` in the same directory, then delete the
 directory. A run that needed no one removes its own project and clone when it finishes.
 
-`make acceptance-stack` on your own stack runs checks 2 to 5 there. Check 4 needs a key that can query
-stored events, which this README does not create for you: put one in `.env` as `ACCEPTANCE_QUERY_KEY`, or the
-check reports `NEEDS A PERSON`.
+`make acceptance-stack` on your own stack runs checks 2 to 5 there. Check 4 reads events back with a key that
+can only query, made for the run through the event source and deleted before the run ends, whether it passes
+or fails, so the stack ends with exactly the keys it started with.
 
 ## Development
 

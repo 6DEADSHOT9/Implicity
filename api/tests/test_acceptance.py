@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from test_event_acceptance import Shell
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "acceptance.py"
 spec = importlib.util.spec_from_file_location("acceptance", SCRIPT)
@@ -429,3 +430,58 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
                 capture_output=True,
                 cwd=directory,
             )
+
+
+class StackWithKeys:
+    """A stack for check 4: only its event store's keys matter here."""
+
+    directory = Path("/stack")
+
+    def __init__(self):
+        self.shell = Shell(keys=("owners-key",))
+
+    def compose(self, *args, input="", **kwargs):
+        return subprocess.CompletedProcess(args, 0, self.shell(*args, input=input), "")
+
+
+@pytest.mark.parametrize("outcome", ["passes", "browser fails", "reading breaks"])
+def test_check_4_leaves_the_stack_with_the_keys_it_started_with(
+    monkeypatch, tmp_path, outcome
+):
+    stack = StackWithKeys()
+    chat = "bfea71ba-eca0-43b1-a207-a1da92409f24"
+
+    def browser(directory, spec, env):
+        if outcome == "browser fails":
+            return "FAIL", "the browser broke"
+        run = {"conversationId": chat, "sessionId": chat, "completedReply": False}
+        Path(env["ACCEPTANCE_RUN_FILE"]).write_text(json.dumps(run))
+        return "PASS", ""
+
+    def wait(*args, **kwargs):
+        if outcome == "reading breaks":
+            raise OSError("event store unreachable")
+        return [{"event": "message_sent"}], []
+
+    monkeypatch.setattr(acceptance, "browser", browser)
+    monkeypatch.setattr(acceptance.events, "wait_for_events", wait)
+    status, detail = acceptance.check_events(stack, VALUES, "http://127.0.0.1:1")
+    assert status == ("PASS" if outcome == "passes" else "FAIL"), detail
+    assert stack.shell.keys == ["owners-key"]
+    assert stack.shell.counter == 1
+
+
+VALUES = {"POSTHOG_PROJECT_ID": "7", "POSTHOG_PORT": "18999"}
+
+
+def test_check_1_passes_at_the_repeat_run_that_changes_nothing():
+    # Setup is the one command; it passes at the repeat run, healthy and changing nothing.
+    stack = SetupStack([KEY, SIGN_IN, SIGN_IN])
+    assert acceptance.check_setup(stack, lambda: None)[0] == "PASS"
+    assert (
+        not stack.runs and not stack.snapshots
+    )  # all three runs and both snapshots were used
+    # Stopping where it says, twice, is not yet a pass: the repeat run is missing.
+    short = SetupStack([KEY, SIGN_IN])
+    with pytest.raises(IndexError):
+        acceptance.check_setup(short, lambda: None)
