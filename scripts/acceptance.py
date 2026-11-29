@@ -4,10 +4,12 @@
     make acceptance-stack    checks 2 to 5 against the stack in this directory
 
 Exit 0: every check passed. 1: a check failed. 3: nothing failed, but a check needs a person
-(the Codex sign-in belongs to the owner, so this script never fakes it).
+(the Codex sign-in is the owner's, so this script never fakes it). `make` reports 3 as
+"Error 3", which is that status and not a failure of make.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -17,56 +19,26 @@ import socket
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PASS, FAIL, HUMAN = "PASS", "FAIL", "NEEDS A PERSON"
-SCOPES = [
-    "project:read", "project:write", "endpoint:read", "endpoint:write",
-    "insight_variable:read", "insight_variable:write",
-]  # fmt: skip
+sys.path.insert(0, str(ROOT / "api" / "src"))
 
-CODEX_SIGN_IN = "docker compose exec hermes hermes auth add openai-codex --type oauth"
+from implicity_api import setup  # noqa: E402
+from implicity_api.modules.event_source import acceptance as events  # noqa: E402
+
+PASS, FAIL, HUMAN = "PASS", "FAIL", "NEEDS A PERSON"
+PROJECT_LABEL = "com.docker.compose.project"
+WORKDIR_LABEL = "com.docker.compose.project.working_dir"
+RENDER, CATALOGUE = "mcp__implicity__render", "mcp__implicity__catalogue"
 RENDER_PROMPT = (
     "Call the catalogue tool, then call the render tool once with a message spec "
     "holding a single Card whose props follow the catalogue. Then say done."
 )
-
-# Run inside PostHog's own container, as the owner would in its UI (README: Setup).
-MINT_KEY = """
-from posthog.models.personal_api_key import PersonalAPIKey
-from posthog.models.utils import generate_random_token_personal, hash_key_value, mask_key_value
-
-key = generate_random_token_personal()
-PersonalAPIKey.objects.create(user=user, team=team, label=%r, scopes=%r,
-    secure_value=hash_key_value(key), mask_value=mask_key_value(key))
-print("ACCEPTANCE_KEY=" + key)
-"""
-NEW_ACCOUNT = """
-import time
-from posthog.models import User
-
-_, team, user = User.objects.bootstrap(
-    organization_name="Acceptance", email=f"acceptance-{time.time_ns()}@example.invalid",
-    password="acceptance-password-123", first_name="Acceptance", is_staff=True)
-"""
-EXISTING_ACCOUNT = """
-from posthog.models import Team
-
-team = Team.objects.get(id=%s)
-user = team.organization.members.first()
-"""
-
-
-def posthog_key(cwd: Path, account: str, label: str, scopes: list[str]) -> str:
-    """A personal API key made inside the stack's PostHog; the person's own is never read."""
-    script = account + MINT_KEY % (label, scopes)
-    out = compose(cwd, "exec", "-T", "posthog", "python", "manage.py", "shell",
-                  input=script, capture_output=True).stdout  # fmt: skip
-    return re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
+# Words nobody types by accident, so finding one in a stored event proves a leak.
+TYPED = ["zebra-quartz-7741"]
 
 
 def parse_env(text: str) -> dict[str, str]:
@@ -89,6 +61,161 @@ def free_ports(count: int) -> list[int]:
             each.close()
 
 
+def clean_environ(base: dict[str, str], directory: Path) -> dict[str, str]:
+    """The caller's environment without anything that could steer Compose or setup.
+
+    Compose lets an exported variable beat the project's .env and flags, and setup lets one
+    beat the values it generates, so a stray COMPOSE_PROJECT_NAME or WEB_PORT would send
+    this run to someone else's stack. Everything .env.example names, and every COMPOSE_*
+    variable, is dropped; the run then sets its own.
+    """
+    named = set(parse_env((directory / ".env.example").read_text())) | {"WEB_PORT"}
+    return {
+        key: value
+        for key, value in base.items()
+        if key not in named
+        and not key.startswith(("COMPOSE_", "VITE_", "IMPLICITY_"))
+        and key != "VIRTUAL_ENV"
+    }
+
+
+class Stack:
+    """One Compose project in one directory. Every command names both explicitly."""
+
+    def __init__(self, directory: Path, project: str, base_env=None):
+        self.directory = directory
+        self.project = project
+        self.env = {
+            **clean_environ(dict(os.environ if base_env is None else base_env), directory),
+            "COMPOSE_PROJECT_NAME": project,
+            "COMPOSE_FILE": str(directory / "compose.yaml"),
+            "COMPOSE_ENV_FILES": str(directory / ".env"),
+            "IMPLICITY_SETUP_NO_BROWSER": "1",
+        }  # fmt: skip
+
+    def _compose_args(self, *args: str) -> list[str]:
+        return [
+            "docker", "compose", "-p", self.project,
+            "-f", str(self.directory / "compose.yaml"),
+            "--env-file", str(self.directory / ".env"),
+            "--profile", "development", *args,
+        ]  # fmt: skip
+
+    def compose(self, *args: str, **kwargs) -> subprocess.CompletedProcess:
+        kwargs.setdefault("check", True)
+        return subprocess.run(
+            self._compose_args(*args),
+            cwd=self.directory,
+            env=self.env,
+            text=True,
+            **kwargs,
+        )
+
+    def hermes(self, *args: str) -> subprocess.CompletedProcess:
+        return self.compose(
+            "exec", "-T", "hermes", "hermes", *args, capture_output=True, check=False
+        )
+
+    def make_setup(self) -> tuple[int, str]:
+        """Run `make setup`, show it as it goes, and return its exit code and output."""
+        process = subprocess.Popen(
+            ["make", "setup"], cwd=self.directory, env=self.env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )  # fmt: skip
+        lines = []
+        for line in process.stdout:
+            sys.stdout.write(line)
+            lines.append(line)
+        return process.wait(), "".join(lines)
+
+    def healthy(self) -> tuple[bool, str]:
+        config = self.compose("config", "--format", "json", capture_output=True).stdout
+        expected = set(json.loads(config)["services"])
+        listing = self.compose(
+            "ps", "-a", "--format", "json", capture_output=True
+        ).stdout
+        rows = [json.loads(line) for line in listing.splitlines() if line.strip()]
+        unhealthy = {
+            row["Service"]
+            for row in rows
+            if row.get("State") != "running" or row.get("Health") != "healthy"
+        }
+        bad = sorted(unhealthy | (expected - {row["Service"] for row in rows}))
+        detail = f"{len(expected) - len(bad)}/{len(expected)} services healthy"
+        return not bad, detail + (f"; not healthy: {bad}" if bad else "")
+
+    def snapshot(self) -> dict:
+        """What a repeated setup must leave exactly as it was."""
+        ids = self.compose("ps", "-q", capture_output=True).stdout.split()
+        migration = self.compose(
+            "exec", "-T", "api-development", "uv", "run", "--locked", "alembic",
+            "-c", "api/alembic.ini", "current", capture_output=True, check=False,
+        )  # fmt: skip
+        return {
+            "containers": sorted(ids),
+            "env": hashlib.sha256((self.directory / ".env").read_bytes()).hexdigest(),
+            "model": self.hermes("config", "get", "model", "--json").stdout,
+            "tools": self.hermes("config", "get", "mcp_servers", "--json").stdout,
+            "migration": migration.stdout.strip().splitlines()[-1:]
+            or [migration.returncode],
+        }
+
+    def existing(self) -> list[str]:
+        """Resources already labelled with this project, whoever made them."""
+        found = []
+        for listing in (
+            ["ps", "-a", "-q"],
+            ["volume", "ls", "-q"],
+            ["network", "ls", "-q"],
+        ):
+            found += subprocess.run(
+                ["docker", *listing, "--filter", f"label={PROJECT_LABEL}={self.project}"],
+                capture_output=True, text=True, check=True,
+            ).stdout.split()  # fmt: skip
+        return found
+
+    def owned(self) -> tuple[bool, str]:
+        """Whether every container of this project came from this directory.
+
+        Only containers record where they were started; a volume or network is covered by
+        the project name being new when this run began (see `claim`).
+        """
+        here = os.path.realpath(self.directory)
+        template = f'{{{{index .Config.Labels "{WORKDIR_LABEL}"}}}}'
+        containers = subprocess.run(
+            ["docker", "ps", "-a", "-q", "--filter", f"label={PROJECT_LABEL}={self.project}"],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()  # fmt: skip
+        for item in containers:
+            directory = subprocess.run(
+                ["docker", "inspect", item, "--format", template],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()  # fmt: skip
+            if os.path.realpath(directory) != here:
+                return (
+                    False,
+                    f"container {item[:12]} of project {self.project} was started in {directory!r}",
+                )
+        return True, ""
+
+    def claim(self) -> None:
+        """Refuse a project name that already has resources: they would not be this run's."""
+        if found := self.existing():
+            raise RuntimeError(
+                f"Compose project {self.project} already has resources: {found}"
+            )
+
+    def teardown(self) -> str:
+        """Remove this run's own resources, and only after checking they are its own."""
+        ok, why = self.owned()
+        if not ok:
+            return f"left in place, not this run's: {why}"
+        self.compose(
+            "down", "--volumes", "--remove-orphans", "--rmi", "local", check=False
+        )
+        return "removed"
+
+
 def sse_parts(stream) -> list[dict]:
     """The JSON parts of an AI SDK event stream, in order."""
     parts = []
@@ -103,26 +230,12 @@ def answer_text(parts: list[dict]) -> str:
     return "".join(part["delta"] for part in parts if part["type"] == "text-delta")
 
 
-def render_outputs(parts: list[dict]) -> list[dict]:
-    calls = {
-        part["toolCallId"]
-        for part in parts
-        if part["type"] == "tool-input-available"
-        and part.get("toolName") == "mcp__implicity__render"
-    }
-    return [
-        part["output"]
-        for part in parts
-        if part["type"] == "tool-output-available" and part["toolCallId"] in calls
-    ]
-
-
 def spec_id(value, depth=0):
     """The id `render` returned, wherever Hermes wrapped it (as the chat relay reads it)."""
     if depth > 5:
         return None
     if isinstance(value, dict):
-        if isinstance(value.get("id"), str):
+        if isinstance(value.get("id"), str) and value["id"]:
             return value["id"]
         value = [
             value[key]
@@ -141,83 +254,89 @@ def spec_id(value, depth=0):
     return None
 
 
+def render_result(parts: list[dict]) -> tuple[str | None, str]:
+    """The spec id of the turn's Render call, or None and the reason there is none."""
+    called = {
+        p["toolCallId"]: p.get("toolName")
+        for p in parts
+        if p["type"] == "tool-input-available"
+    }
+    renders = {call for call, name in called.items() if name == RENDER}
+    if not renders:
+        return None, "the model never called the Render tool"
+    ids = [
+        found
+        for p in parts
+        if p["type"] == "tool-output-available" and p["toolCallId"] in renders
+        if (found := spec_id(p["output"]))
+    ]
+    if not ids:
+        return None, "Render ran but returned no spec id"
+    render_started = min(
+        i for i, p in enumerate(parts)
+        if p["type"] == "tool-input-available" and p["toolCallId"] in renders
+    )  # fmt: skip
+    catalogue_done = [
+        i for i, p in enumerate(parts)
+        if p["type"] == "tool-output-available" and called.get(p["toolCallId"]) == CATALOGUE
+    ]  # fmt: skip
+    if not catalogue_done or min(catalogue_done) > render_started:
+        return None, "Catalogue did not finish before Render was called"
+    return ids[-1], ""
+
+
 def exit_code(results: dict[str, tuple[str, str]]) -> int:
     statuses = {status for status, _ in results.values()}
     return 1 if FAIL in statuses else 3 if HUMAN in statuses else 0
 
 
-def run(args, *, cwd=ROOT, env=None, check=True, **kwargs):
-    return subprocess.run(
-        args,
-        cwd=cwd,
-        env={**os.environ, **(env or {})},
-        text=True,
-        check=check,
-        **kwargs,
-    )
-
-
-def compose(cwd: Path, *args, **kwargs):
-    return run(
-        ["docker", "compose", "--profile", "development", *args], cwd=cwd, **kwargs
-    )
-
-
-def stack_healthy(cwd: Path) -> tuple[bool, str]:
-    expected = set(
-        json.loads(
-            compose(cwd, "config", "--format", "json", capture_output=True).stdout
-        )["services"]
-    )
-    rows = [
-        json.loads(line)
-        for line in compose(
-            cwd, "ps", "-a", "--format", "json", capture_output=True
-        ).stdout.splitlines()
-        if line.strip()
-    ]
-    bad = [
-        row["Service"]
-        for row in rows
-        if row.get("State") != "running" or row.get("Health") != "healthy"
-    ]
-    missing = expected - {row["Service"] for row in rows}
-    return (
-        not bad and not missing,
-        f"{len(rows) - len(bad)}/{len(expected)} services healthy"
-        + (f"; not healthy: {sorted(bad + sorted(missing))}" if bad or missing else ""),
-    )
-
-
-def http(method, url, body=None, headers=None, timeout=60):
+def http(method, url, body=None, timeout=60):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={"Content-Type": "application/json", **(headers or {})},
+        url, data=data, method=method, headers={"Content-Type": "application/json"}
     )
     return urllib.request.urlopen(request, timeout=timeout)
 
 
-def codex_signed_in(cwd: Path) -> bool:
-    result = compose(cwd, "exec", "-T", "hermes", "hermes", "auth", "status", "openai-codex",
-                     capture_output=True, check=False)  # fmt: skip
-    return bool(
-        re.search(
-            r"(?im)^openai-codex:\s*(?:authenticated|logged in)\b",
-            result.stdout + result.stderr,
+def hermes_state(stack: Stack) -> tuple[str, str]:
+    """ok, signed-out, wrong-provider or error, for the model Hermes is configured to use."""
+    wanted = setup.hermes_model()["provider"]
+    shown = stack.hermes("config", "get", "model", "--json")
+    if shown.returncode:
+        return "error", "could not read Hermes's model configuration"
+    try:
+        model = json.loads(shown.stdout)
+    except json.JSONDecodeError:
+        return "error", "Hermes's model configuration is not readable"
+    if model.get("provider") != wanted or model.get("base_url"):
+        return "wrong-provider", (
+            f"Hermes is set to use {model.get('provider')!r}"
+            f"{' at ' + model['base_url'] if model.get('base_url') else ''}, not {wanted!r}; "
+            "credentials alone do not make a turn use the subscription"
         )
-    )
+    status = stack.hermes("auth", "status", wanted)
+    if status.returncode:
+        return "error", "Hermes could not report its sign-in status"
+    text = status.stdout + status.stderr
+    if setup.hermes_signed_in(text, wanted):
+        return "ok", ""
+    if re.search(rf"(?im)^{re.escape(wanted)}:\s*logged out", text):
+        return "signed-out", ""
+    return "error", "Hermes reported a sign-in status that was not recognised"
 
 
-def check_chat(cwd: Path, web: str) -> tuple[str, str]:
+def check_chat(directory: Path, web: str, state) -> tuple[str, str]:
     """Check 2: a chat works end to end through Hermes on the Codex subscription."""
-    if not codex_signed_in(cwd):
+    status, why = state()
+    if status == "signed-out":
+        command = setup.hermes_sign_in_command(setup.hermes_model()["provider"])
         return HUMAN, (
-            "Hermes is signed out of Codex, and only the owner can sign in. Run "
-            f"`! cd {cwd} && {CODEX_SIGN_IN}`, finish the sign-in, then `make acceptance-stack`."
+            "Hermes is signed out, and only the owner can sign in. In a terminal run\n"
+            f"cd {directory} && {command}\n"
+            "finish the sign-in in the browser, then run make acceptance-stack there."
         )
+    if status != "ok":
+        return FAIL, why
 
     def turn(conversation: str, text: str) -> list[dict]:
         body = {"id": conversation, "session_id": str(uuid.uuid4()),
@@ -225,132 +344,212 @@ def check_chat(cwd: Path, web: str) -> tuple[str, str]:
         with http("POST", f"{web}/api/chat", body, timeout=300) as response:
             return sse_parts(response)
 
-    with http("POST", f"{web}/api/conversations", {}) as response:
-        conversation = json.load(response)["id"]
-    parts = turn(conversation, "Reply with the single word PONG.")
-    errors = [part["errorText"] for part in parts if part["type"] == "error"]
-    if errors or "pong" not in answer_text(parts).lower():
-        return FAIL, f"chat turn failed: {errors or answer_text(parts)!r}"
-    with http("GET", f"{web}/api/conversations/{conversation}") as response:
-        roles = [message["role"] for message in json.load(response)["messages"]]
-    if roles != ["user", "assistant"]:
-        return (
-            FAIL,
-            f"the turn was not stored as a user and an assistant message: {roles}",
-        )
-    parts = turn(conversation, RENDER_PROMPT)
-    errors = [part["errorText"] for part in parts if part["type"] == "error"]
-    rendered = [
-        output for output in render_outputs(parts) if isinstance(output, dict) or output
-    ]
-    if errors or not rendered:
-        return (
-            FAIL,
-            f"the model did not complete a Render tool call: {errors or 'no render output'}",
+    def incomplete(parts: list[dict]) -> str | None:
+        errors = [part["errorText"] for part in parts if part["type"] == "error"]
+        if errors:
+            return f"the turn ended with an error: {errors[0]}"
+        if not any(part["type"] == "finish" for part in parts):
+            return "the turn's stream never completed"
+        return None
+
+    try:
+        with http("POST", f"{web}/api/conversations", {}) as response:
+            conversation = json.load(response)["id"]
+        parts = turn(conversation, "Reply with the single word PONG.")
+        if problem := incomplete(parts):
+            return FAIL, problem
+        if "pong" not in answer_text(parts).lower():
+            return FAIL, f"the answer was {answer_text(parts)!r}, not PONG"
+        parts = turn(conversation, RENDER_PROMPT)
+        if problem := incomplete(parts):
+            return FAIL, problem
+        found, why = render_result(parts)
+        if not found:
+            return FAIL, why
+        with http("GET", f"{web}/api/conversations/{conversation}") as response:
+            messages = json.load(response)["messages"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return FAIL, f"the chat API failed: {type(error).__name__}: {error}"
+    last = messages[-1] if messages else {}
+    if last.get("role") != "assistant" or last.get("message_spec_id") != found:
+        return FAIL, (
+            f"Render returned spec {found}, but the stored assistant message carries "
+            f"{last.get('message_spec_id')!r}"
         )
     return (
         PASS,
-        f"a turn answered through Hermes, and the model called Render and the app stored its message spec ({rendered[0]})",
+        f"a turn answered through Hermes, and Render's spec {found} is on the stored answer",
     )
 
 
-def browser(cwd: Path, spec: str, env: dict[str, str]) -> tuple[str, str]:
-    result = run(
+def browser(directory: Path, spec: str, env: dict[str, str]) -> tuple[str, str]:
+    result = subprocess.run(
         ["npx", "--yes", "pnpm@12.23.0", "--filter", "@implicity/web", "exec", "playwright", "test",
          "-c", "playwright.acceptance.config.ts", spec],
-        cwd=cwd, env=env, check=False, capture_output=True,
+        cwd=directory, env={**os.environ, **env}, check=False, capture_output=True, text=True,
     )  # fmt: skip
     tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-25:])
     return (PASS if result.returncode == 0 else FAIL), tail
 
 
-def stack_checks(cwd: Path, env: dict[str, str]) -> dict[str, tuple[str, str]]:
-    web = f"http://127.0.0.1:{env['WEB_PORT']}"
-    posthog = f"http://127.0.0.1:{env['POSTHOG_PORT']}"
-    browser_env = {
-        "ACCEPTANCE_WEB_URL": web,
-        "ACCEPTANCE_POSTHOG_URL": posthog,
-        # Reading events needs query:read, which the setup key does not carry.
-        "ACCEPTANCE_POSTHOG_KEY": posthog_key(
-            cwd,
-            EXISTING_ACCOUNT % env["POSTHOG_PROJECT_ID"],
-            "Acceptance query",
-            ["query:read"],
-        ),
-        "ACCEPTANCE_POSTHOG_PROJECT": env.get("POSTHOG_PROJECT_ID", ""),
-    }
+def check_events(stack: Stack, values: dict[str, str], web: str):
+    """Check 4: a real chat's events reach the stack's event store, and hold no content."""
+    store = events.connect(values)
+    if store is None:
+        return HUMAN, events.KEY_NEEDED
+    client, project = store
+    run_file = Path(tempfile.mkdtemp(prefix="implicity-run-")) / "run.json"
+    status, tail = browser(
+        stack.directory, "events",
+        {"ACCEPTANCE_WEB_URL": web, "ACCEPTANCE_RUN_FILE": str(run_file), "ACCEPTANCE_TYPED": TYPED[0]},
+    )  # fmt: skip
+    if status != PASS or not run_file.exists():
+        return FAIL, tail
+    run = json.loads(run_file.read_text())
+    try:
+        stored, found = events.wait_for_events(
+            client, project, run["sessionId"], conversation_id=run["conversationId"],
+            completed_reply=run["completedReply"], typed=TYPED,
+        )  # fmt: skip
+    except Exception as error:  # the event store, its API or the network
+        return (
+            FAIL,
+            f"could not read the stored events: {type(error).__name__}: {error}",
+        )
+    if found:
+        return FAIL, "\n".join(found[:10])
+    names = ", ".join(sorted({item["event"] for item in stored}))
+    reply = (
+        "with a completed reply"
+        if run["completedReply"]
+        else "with no completed reply (Hermes signed out)"
+    )
+    return (
+        PASS,
+        f"{len(stored)} stored events for this run's own session {reply}, all within the contract: {names}",
+    )
+
+
+def stack_checks(stack: Stack, values: dict[str, str]) -> dict[str, tuple[str, str]]:
+    web = f"http://127.0.0.1:{values.get('WEB_PORT', '5173')}"
+    browser_env = {"ACCEPTANCE_WEB_URL": web}
     return {
-        "2 chat through Hermes": check_chat(cwd, web),
-        "3 gallery, 39 skeletons": browser(cwd, "gallery", browser_env),
-        "4 events in PostHog": browser(cwd, "events", browser_env),
-        "5 engine demo": browser(cwd, "engine-demo", browser_env),
+        "2 chat through Hermes": check_chat(
+            stack.directory, web, lambda: hermes_state(stack)
+        ),
+        "3 gallery, 39 skeletons": browser(stack.directory, "gallery", browser_env),
+        "4 events with no message content": check_events(stack, values, web),
+        "5 engine demo": browser(stack.directory, "engine-demo", browser_env),
     }
+
+
+SETUP_STATUS = re.compile(r"(?m)^setup-status: (\S+)\s*$")
+
+
+def setup_outcome(output: str) -> str | None:
+    found = SETUP_STATUS.findall(output)
+    return found[-1] if found else None
+
+
+def check_setup(stack, bootstrap) -> tuple[str, str]:
+    """Check 1: setup brings the whole stack up, stops only where it says, and is safe to repeat.
+
+    `stack` provides make_setup(), healthy() and snapshot(); `bootstrap()` does what a person does
+    between the first two runs. A stop counts only when setup names it, so a failing recipe that
+    also exits 2 is a failure, and every step must leave every service healthy.
+    """
+
+    def run(step: str, allowed: dict[str, int]):
+        code, output = stack.make_setup()
+        outcome = setup_outcome(output)
+        if outcome not in allowed or code != allowed[outcome]:
+            return (
+                None,
+                f"{step}: setup exited {code} with status {outcome!r}; expected one of {sorted(allowed)}",
+            )
+        ok, health = stack.healthy()
+        if not ok:
+            return None, f"{step}: {health}"
+        return outcome, health
+
+    first, detail = run("first run", {"event-store-key-needed": 2})
+    if not first:
+        return FAIL, detail
+    bootstrap()
+    second, detail = run("run after the key", {"sign-in-needed": 2, "complete": 0})
+    if not second:
+        return FAIL, detail
+    before = stack.snapshot()
+    third, detail = run("repeat run", {second: 2 if second == "sign-in-needed" else 0})
+    if not third:
+        return FAIL, detail
+    after = stack.snapshot()
+    if before != after:
+        changed = sorted(key for key in before if before[key] != after[key])
+        return FAIL, f"a repeat run changed {changed}"
+    return PASS, (
+        f"stopped first at the event store's key, then at {second!r}; {detail}; "
+        "a repeat run changed nothing (containers, .env, Hermes, migrations)"
+    )
 
 
 def fresh(keep: bool) -> dict[str, tuple[str, str]]:
-    if subprocess.run(
+    dirty = subprocess.run(
         ["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True
-    ).stdout.strip():
+    )
+    if dirty.stdout.strip():
         print(
             "Note: the clone holds the last commit, not your uncommitted changes.",
             file=sys.stderr,
         )
     clone = Path(tempfile.mkdtemp(prefix="implicity-acceptance-"))
-    run(["git", "clone", "--no-hardlinks", "--quiet", str(ROOT), str(clone)])
-    web, hermes, posthog = free_ports(3)
-    project = f"implicity-acceptance-{secrets.token_hex(4)}"
-    # Compose reads this file from the clone, so every command run there names the same project.
-    (clone / ".env").write_text(
-        f"COMPOSE_PROJECT_NAME={project}\nWEB_PORT={web}\nHERMES_PORT={hermes}\nPOSTHOG_PORT={posthog}\n"
+    subprocess.run(
+        ["git", "clone", "--no-hardlinks", "--quiet", str(ROOT), str(clone)], check=True
     )
-    setup_env = {"IMPLICITY_SETUP_NO_BROWSER": "1"}
+    web, hermes, store = free_ports(3)
+    project = f"implicity-acceptance-{secrets.token_hex(4)}"
+    ports = {
+        "WEB_PORT": str(web),
+        "HERMES_PORT": str(hermes),
+        **events.port_setting(store),
+    }
+    (clone / ".env").write_text(
+        "".join(
+            f"{k}={v}\n" for k, v in {"COMPOSE_PROJECT_NAME": project, **ports}.items()
+        )
+    )
+    stack = Stack(clone, project)
+    stack.env.update(ports)  # an explicit value beats anything the caller had exported
+    stack.claim()
     results: dict[str, tuple[str, str]] = {}
-    try:
-        first = run(["make", "setup"], cwd=clone, env=setup_env, check=False)
-        healthy, detail = stack_healthy(clone)
-        results["1 one command brings it up"] = (
-            (PASS if healthy and first.returncode == 2 else FAIL),
-            f"`make setup` stopped at PostHog's one-time key (exit {first.returncode}); {detail}",
+
+    def bootstrap():
+        entries = events.new_account_with_key(
+            lambda *args, **kw: stack.compose(*args, capture_output=True, **kw).stdout,
+            events.SETUP_SCOPES + events.QUERY_SCOPES,
         )
-        if not healthy:
-            return results
-        # The one-time PostHog account and key are made in its UI by a person; here the same objects are made directly.
-        key = posthog_key(clone, NEW_ACCOUNT, "Acceptance setup", SCOPES)
         with (clone / ".env").open("a") as stream:
-            stream.write(f"POSTHOG_PERSONAL_API_KEY={key}\n")
-        second = run(["make", "setup"], cwd=clone, env=setup_env, check=False)
-        again = run(
-            ["make", "setup"],
-            cwd=clone,
-            env=setup_env,
-            check=False,
-            capture_output=True,
-        )
-        if second.returncode not in (0, 2) or again.returncode != second.returncode:
-            results["1 one command brings it up"] = (
-                FAIL,
-                f"make setup after the PostHog key exited {second.returncode}, then {again.returncode}",
-            )
-            return results
-        results.update(stack_checks(clone, parse_env((clone / ".env").read_text())))
+            stream.writelines(f"{k}={v}\n" for k, v in entries.items())
+
+    try:
+        results["1 one command brings it up"] = check_setup(stack, bootstrap)
+        if results["1 one command brings it up"][0] == PASS:
+            results.update(stack_checks(stack, parse_env((clone / ".env").read_text())))
         return results
     finally:
         print(
             f"\nClone: {clone}\nCompose project: {project}  web http://127.0.0.1:{web}"
         )
         if keep or any(status == HUMAN for status, _ in results.values()):
-            print(f"Stack left running. Tear it down with: cd {clone} && make down")
-        else:
-            compose(
-                clone,
-                "down",
-                "--volumes",
-                "--remove-orphans",
-                "--rmi",
-                "local",
-                check=False,
+            print(
+                "The stack is left running, for the sign-in. When you are done with it, run\n"
+                f"cd {clone} && make down\nand delete the clone."
             )
-            shutil.rmtree(clone, ignore_errors=True)
+        else:
+            outcome = stack.teardown()
+            print(f"Teardown: {outcome}")
+            if outcome == "removed":
+                shutil.rmtree(clone, ignore_errors=True)
 
 
 def report(results: dict[str, tuple[str, str]]) -> int:
@@ -370,10 +569,14 @@ def main() -> int:
     )
     arguments = parser.parse_args()
     if arguments.mode == "stack":
-        env = parse_env((ROOT / ".env").read_text())
-        env.setdefault("WEB_PORT", "5173")
-        env.setdefault("POSTHOG_PORT", "18000")
-        return report(stack_checks(ROOT, env))
+        values = parse_env((ROOT / ".env").read_text())
+        project = (
+            os.environ.get("COMPOSE_PROJECT_NAME")
+            or values.get("COMPOSE_PROJECT_NAME")
+            or "implicity-6deadshot9-local"
+        )
+        values.setdefault("WEB_PORT", "5173")
+        return report(stack_checks(Stack(ROOT, project), values))
     return report(fresh(arguments.keep))
 
 

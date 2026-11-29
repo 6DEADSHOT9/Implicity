@@ -44,14 +44,46 @@ print("ACCEPTANCE_KEY=" + key)
 """
 
 
-def new_account_with_key(run_in_store: Callable[[str], str], scopes: list[str]) -> str:
+QUERY_KEY = "ACCEPTANCE_QUERY_KEY"
+KEY_NEEDED = (
+    f"Reading stored events needs a key that can query them. Create a personal API key "
+    f"with the {QUERY_SCOPES[0]} scope in the event store, put it in .env as "
+    f"{QUERY_KEY}, then run make acceptance-stack."
+)
+
+
+def port_setting(port: int) -> dict[str, str]:
+    return {"POSTHOG_PORT": str(port)}
+
+
+def new_account_with_key(compose: Callable[..., str], scopes: list[str]) -> dict:
     """The one-time account and personal key a person makes in the store's own UI.
 
-    Only for a stack this run created. `run_in_store` runs a Python script inside the
-    store's container and returns what it printed.
+    Only for a stack this run created. One key serves setup and the later reads, so a
+    run adds exactly one. `compose` runs a Compose command and returns its output.
+    Returns the .env entries that hold the key.
     """
-    out = run_in_store(ACCOUNT + MINT_KEY % ("Acceptance", scopes))
-    return re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
+    out = compose(
+        "exec", "-T", "posthog", "python", "manage.py", "shell",
+        input=ACCOUNT + MINT_KEY % ("Acceptance", scopes),
+    )  # fmt: skip
+    key = re.search(r"ACCEPTANCE_KEY=(\S+)", out)[1]
+    return {"POSTHOG_PERSONAL_API_KEY": key, QUERY_KEY: key}
+
+
+SETUP_SCOPES = [
+    "project:read", "project:write", "endpoint:read", "endpoint:write",
+    "insight_variable:read", "insight_variable:write",
+]  # fmt: skip
+
+
+def connect(values: dict[str, str]) -> tuple[PostHog, int] | None:
+    """The event store for a stack's .env values, or None without a query key."""
+    key = values.get(QUERY_KEY)
+    if not key:
+        return None
+    base = f"http://127.0.0.1:{values.get('POSTHOG_PORT', '18000')}"
+    return PostHog(base, key), int(values["POSTHOG_PROJECT_ID"])
 
 
 def stored_events(client: PostHog, project_id: int, session_id: str) -> list[dict]:
