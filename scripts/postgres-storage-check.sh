@@ -13,4 +13,4 @@ trap 'compose down --volumes >/dev/null 2>&1 || true' EXIT
 
 compose up -d --wait --wait-timeout 120 >/dev/null
 IMPLICITY_TEST_POSTGRES_URL="postgresql+psycopg://postgres:check@127.0.0.1:$port/check" \
-  uv run --locked --with "psycopg[binary]==3.2.13" pytest api/tests/test_temporary_chat_storage.py -q
+  uv run --locked --group postgres-test pytest api/tests/test_temporary_chat_storage.py -q

@@ -61,3 +61,17 @@ def test_the_readme_requires_an_engine_without_the_loopback_exposure_bugs():
 def test_the_readme_says_local_containers_count_as_this_machine():
     readme = " ".join((ROOT / "README.md").read_text().split()).lower()
     assert "containers on this machine count as the machine itself" in readme
+
+
+def test_the_postgres_check_runs_from_a_test_group_in_the_committed_lock():
+    import tomllib
+
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert root["dependency-groups"]["postgres-test"] == ["psycopg[binary]==3.2.13"]
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    locked = {package["name"]: package["version"] for package in lock["package"]}
+    assert locked["psycopg"] == locked["psycopg-binary"] == "3.2.13"
+    script = (ROOT / "scripts" / "postgres-storage-check.sh").read_text()
+    # Nothing is resolved outside the lock.
+    assert "--with" not in script
+    assert "uv run --locked --group postgres-test" in script

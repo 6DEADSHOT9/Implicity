@@ -11,6 +11,8 @@ dev = [
     "pytest==9.0.2",
     "ruff==0.14.8",
 ]
+# Only for scripts/postgres-storage-check.sh, so a normal install never pulls it.
+postgres-test = ["psycopg[binary]==3.2.13"]
 
 [tool.uv.workspace]
 members = ["api", "engine/python", "engine/demo", "contracts/python"]

@@ -6,7 +6,6 @@ IMPLICITY_TEST_POSTGRES_URL is set (make postgres-storage-check starts one).
 
 import os
 import threading
-import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -269,8 +268,10 @@ class Overlap:
         assert self.reached.wait(10), "the held operation never reached its pause"
         second = threading.Thread(target=call, args=("intruder", intruder))
         second.start()
-        # On PostgreSQL the intruder is now waiting for the held operation's lock.
-        time.sleep(0.5)
+        # The intruder finishes untouched, or is blocked on the held operation's lock
+        # (PostgreSQL); only then is the held operation let go.
+        second.join(1.0)
+        self.blocked = second.is_alive()
         self.release.set()
         first.join(20)
         second.join(20)
@@ -328,15 +329,18 @@ def test_an_attach_overlapping_a_leave_leaves_no_claimed_spec(stores, how):
     nothing_left(app_store)
 
 
+# Where the leave is held while an attach runs: before it reads its messages, and after
+# the read but before it deletes their specs (the window the messages' lock closes).
+@pytest.mark.parametrize(
+    "held_at", ["SELECT MESSAGES.DATA", "DELETE FROM MESSAGE_SPECS"]
+)
 @pytest.mark.parametrize("how", ["leave", "daily cleanup"])
-def test_a_leave_overlapping_an_attach_leaves_no_claimed_spec(stores, how):
+def test_a_leave_overlapping_an_attach_leaves_no_claimed_spec(stores, how, held_at):
     bind, app_store, _ = stores
     conversation = create_conversation(app_store, temporary=True)
     answer = save_message(app_store, conversation.id, SESSION_ID, "assistant", "a")
     spec_id = save_message_spec(SPEC, app_store)
-    overlap = Overlap(
-        bind, lambda statement: statement.startswith("SELECT MESSAGES.DATA")
-    )
+    overlap = Overlap(bind, lambda statement: statement.startswith(held_at))
     errors = overlap.run(
         leave_or_cleanup(how, app_store, conversation),
         lambda: attach_message_spec(answer.id, spec_id, app_store),
