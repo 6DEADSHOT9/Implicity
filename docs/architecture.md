@@ -271,7 +271,7 @@ The person agrees once at onboarding, can see and correct everything afterwards,
 
 **Onboarding.** A short intro, then one screen with three switches, all on, each explained in one line: memory, deleted drafts, and state inference. The screen also says a typing profile is kept. It asks nothing else. The choices are saved by the memory module, so the person agrees once on any browser. In Stage 1 the first look follows the system's dark or light setting; mapping text size and touch to the first look is later work (#166). Everything else is learned.
 
-**Temporary chat.** A chat that sends no behaviour events, saves no memory, reads no drafts and feeds no inference. It is kept only while it is open: it never appears in the person's chats, it is deleted when they leave it, and a daily cleanup removes any left older than a day.
+**Temporary chat.** A chat that sends no behaviour events, saves no memory, reads no drafts and feeds no inference. It is kept only while it is open: it never appears in the person's chats, it is deleted when they leave it, and a daily cleanup removes any left older than a day. Deleting it also removes its Hermes session and the Agent module's record of that session. If Hermes cannot delete a session, Hermes's own retention clears it, and that limit is stated in the README. Backups never contain a temporary chat. "Deleted" means gone from the app and from every backup; bytes left in the live database file's free space are covered by the machine's disk encryption (see Protection at rest), with no forced overwrite on the running machine.
 
 **Data controls, in Settings.**
 
@@ -285,7 +285,7 @@ The person agrees once at onboarding, can see and correct everything afterwards,
 
 **Access.** Open from the machine itself. A passcode is required from any other device on the network. Containers on the same machine count as the machine itself, like any local process. Stage 1 publishes the app on loopback only and ships no network ingress; a secure ingress for other devices, with TLS and the passcode, is later work (#165). Implicity's MCP server is reachable only on the stack's internal network, never through a published port (ADR 0030).
 
-**Protection at rest.** The database is not encrypted by Implicity; the machine's own disk encryption is relied on. Encryption is required before any hosted version.
+**Protection at rest.** The database is not encrypted by Implicity; the machine's own disk encryption is relied on. That also covers bytes of deleted records left in the live database file's free space. Encryption is required before any hosted version.
 
 **Backups.** An automatic daily copy of the SQLite file, with the last seven kept. Restoring is replacing the file.
 
