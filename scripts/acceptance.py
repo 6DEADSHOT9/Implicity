@@ -55,6 +55,20 @@ def read_env(path: Path) -> dict[str, str]:
     return setup.read_env(path, environ=clean_environ(dict(os.environ), path.parent))
 
 
+def clone_parent(environ) -> Path:
+    """Where fresh clones live: not in the temporary directory.
+
+    macOS deletes files in $TMPDIR not accessed for three days, and a clone's package files
+    keep the old access times of the caches they came from, so a clone there loses most of its
+    .venv and node_modules when the nightly cleanup runs, even in the middle of a run. A cache
+    directory in the home folder is left alone. IMPLICITY_ACCEPTANCE_DIR chooses another.
+    """
+    chosen = environ.get("IMPLICITY_ACCEPTANCE_DIR")
+    parent = Path(chosen) if chosen else Path.home() / ".cache" / "implicity-acceptance"
+    parent.mkdir(parents=True, exist_ok=True)
+    return parent
+
+
 def free_ports(count: int) -> list[int]:
     sockets = [socket.socket() for _ in range(count)]
     try:
@@ -831,7 +845,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
             "Note: the clone holds the last commit, not your uncommitted changes.",
             file=sys.stderr,
         )
-    clone = Path(tempfile.mkdtemp(prefix="implicity-acceptance-"))
+    clone = Path(tempfile.mkdtemp(prefix="run-", dir=clone_parent(os.environ)))
     subprocess.run(
         ["git", "clone", "--no-hardlinks", "--quiet", str(ROOT), str(clone)], check=True
     )

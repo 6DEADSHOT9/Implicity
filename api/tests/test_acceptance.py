@@ -4,6 +4,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1325,3 +1326,22 @@ def test_check_1_records_the_stacks_resources_after_every_setup_run():
     steps = []
     acceptance.check_setup(stack, lambda: None, after_run=lambda: steps.append(1))
     assert len(steps) == 3
+
+
+def test_the_fresh_clone_lives_outside_the_cleaned_temporary_directory(
+    tmp_path, monkeypatch
+):
+    # macOS removes files in $TMPDIR last accessed over three days ago, and a clone's
+    # package files keep their old cache dates, so a clone there loses most of its .venv
+    # and node_modules when the nightly cleanup runs, even in the middle of a run.
+    real_home = Path.home()
+    temporary = Path(tempfile.gettempdir()).resolve()
+    assert temporary not in real_home.resolve().parents
+    monkeypatch.delenv("IMPLICITY_ACCEPTANCE_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    parent = acceptance.clone_parent(os.environ)
+    assert parent == tmp_path / "home" / ".cache" / "implicity-acceptance"
+    assert parent.is_dir()
+    chosen = tmp_path / "elsewhere"
+    assert acceptance.clone_parent({"IMPLICITY_ACCEPTANCE_DIR": str(chosen)}) == chosen
+    assert chosen.is_dir()
