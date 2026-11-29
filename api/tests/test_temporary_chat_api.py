@@ -142,19 +142,27 @@ def test_an_ordinary_chat_keeps_its_agent_session(tmp_path):
         assert agent.deleted == []
 
 
-def test_an_agent_that_cannot_delete_does_not_block_leaving(tmp_path):
+def test_an_agent_that_raises_keeps_the_chat_for_the_next_attempt(tmp_path):
     class Failing(FakeAgent):
+        broken = True
+
         def delete_conversation(self, conversation_id):
             super().delete_conversation(conversation_id)
-            raise RuntimeError("Hermes is down")
+            if self.broken:
+                raise RuntimeError("the agent store is unavailable")
+            return True
 
     agent = Failing()
     with make_client(tmp_path, agent) as client:
         temporary = client.post("/api/conversations", json={"temporary": True}).json()
         send(client, temporary["id"])
+        # Hermes failing is the Agent's to absorb; the Agent itself failing leaves the
+        # chat in place (still never listed), so no Agent record is left behind.
+        assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 503
+        assert len(stored_rows(tmp_path, "conversations")) == 1
+        assert client.get("/api/conversations").json() == []
+        agent.broken = False
         assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 204
-        assert agent.deleted == [temporary["id"]]
-        assert client.get(f"/api/conversations/{temporary['id']}").status_code == 404
         assert stored_rows(tmp_path, "conversations") == []
         assert stored_rows(tmp_path, "messages") == []
 
@@ -189,38 +197,56 @@ def test_the_daily_cleanup_asks_the_agent_to_delete_each_leftover(tmp_path):
     assert agent.deleted == [made["old-temporary"]]
 
 
-def test_the_daily_cleanup_goes_on_when_the_agent_fails(tmp_path):
+def test_the_daily_cleanup_keeps_a_chat_the_agent_could_not_handle(tmp_path):
     from datetime import datetime, timezone
 
     from implicity_api.modules.app import discard_expired_temporary_chats
 
     now = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
     app_store, made = cleanup_store(tmp_path, now)
-    older = create_conversation(app_store, now.replace(year=2026, month=5), True).id
+    older = create_conversation(app_store, now.replace(month=5), True).id
 
     class Failing(FakeAgent):
         def delete_conversation(self, conversation_id):
             super().delete_conversation(conversation_id)
-            raise RuntimeError("Hermes is down")
+            if conversation_id == older:
+                raise RuntimeError("the agent store is unavailable")
+            return True
 
     agent = Failing()
-    assert discard_expired_temporary_chats(app_store, now, lambda: agent) == 2
-    # The first failure did not stop the second chat's session from being asked about.
+    assert discard_expired_temporary_chats(app_store, now, lambda: agent) == 1
+    # The other leftover was still handled; the failed one waits for the next cleanup.
     assert sorted(agent.deleted) == sorted([made["old-temporary"], older])
     remaining = {row.id for row in app_store.list(Conversation)}
-    assert remaining == {made["new-temporary"], made["old-ordinary"]}
+    assert remaining == {made["new-temporary"], made["old-ordinary"], older}
 
 
-def test_the_daily_cleanup_builds_no_agent_when_nothing_is_left(tmp_path):
+def test_startup_cleanup_builds_the_agent_only_when_there_is_something_to_do(tmp_path):
     from datetime import datetime, timezone
 
-    from implicity_api.modules.app import discard_expired_temporary_chats
+    from implicity_api.models.agent import PendingDeletion
+    from implicity_api.stores.app import discard_expired_temporary_chats
 
-    now = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
-    app_store, _ = cleanup_store(tmp_path, now)
-    discard_expired_temporary_chats(app_store, now, lambda: FakeAgent())
+    now = datetime.now(timezone.utc)
+    bind = create_engine(f"sqlite:///{tmp_path / 'startup.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    app_store = create_store("app", bind)
+    create_conversation(app_store, now, True)
+    create_conversation(app_store, now, False)
 
     def refuse():
-        raise AssertionError("no agent is needed when there is nothing to delete")
+        raise AssertionError("no agent is needed when there is nothing to do")
 
-    assert discard_expired_temporary_chats(app_store, now, refuse) == 0
+    assert discard_expired_temporary_chats(refuse, bind) == 0
+    # A pending Hermes delete is something to do, even with no chat left to remove.
+    create_store("agent", bind).put(
+        PendingDeletion(
+            id="550e8400-e29b-41d4-a716-446655440700", session_id=None, data={}
+        )
+    )
+    agent = FakeAgent()
+    agent.retried = 0
+    agent.retry_pending_deletions = lambda: setattr(agent, "retried", agent.retried + 1)
+    assert discard_expired_temporary_chats(lambda: agent, bind) == 0
+    assert agent.retried == 1

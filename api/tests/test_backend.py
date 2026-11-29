@@ -63,7 +63,12 @@ TABLES_BY_OWNER = {
         "workflows",
         "files",
     },
-    "agent": {"agent_sessions", "quota_log", "quota_settings"},
+    "agent": {
+        "agent_sessions",
+        "quota_log",
+        "quota_settings",
+        "pending_hermes_deletions",
+    },
 }
 DECISION = {
     "id": "dec_550e8400-e29b-41d4-a716-446655440003",
@@ -233,7 +238,10 @@ def test_table_ownership_is_keyed_by_owner_and_matches_storage_contract():
     migration_tables = {
         owner: set(tables) for owner, tables in migration["TABLES_BY_OWNER"].items()
     }
-    assert migration_tables["agent"] == TABLES_BY_OWNER["agent"] - {"quota_settings"}
+    assert migration_tables["agent"] == TABLES_BY_OWNER["agent"] - {
+        "quota_settings",
+        "pending_hermes_deletions",
+    }
     assert migration_tables["memory"] == TABLES_BY_OWNER["memory"] - {"consent"}
     assert {
         owner: tables

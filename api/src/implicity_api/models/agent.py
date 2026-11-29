@@ -24,3 +24,9 @@ class QuotaLog(OwnedRow, Base):
 
 class QuotaSettings(OwnedRow, Base):
     __tablename__ = "quota_settings"
+
+
+class PendingDeletion(OwnedRow, Base):
+    """A conversation whose Hermes session and answers are still to be deleted."""
+
+    __tablename__ = "pending_hermes_deletions"

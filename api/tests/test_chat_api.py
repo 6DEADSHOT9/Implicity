@@ -29,6 +29,9 @@ class FakeAgent:
         self.deleted.append(conversation_id)
         return True
 
+    def retry_pending_deletions(self):
+        return 0
+
     def send(self, _conversation_id, message):
         async def parts():
             assert message.text == "Hello"

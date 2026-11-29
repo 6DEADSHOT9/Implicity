@@ -287,12 +287,19 @@ def create_app(
 
     @app.delete("/api/conversations/{conversation_id}", status_code=204)
     def leave_conversation(conversation_id: str) -> Response:
-        from implicity_api.modules.app.chat import delete_temporary_conversation
+        from implicity_api.modules.app.chat import (
+            AgentUnavailableError,
+            delete_temporary_conversation,
+        )
 
         try:
             deleted = delete_temporary_conversation(
                 get_conversation_store(), conversation_id, get_agent
             )
+        except AgentUnavailableError as error:
+            raise HTTPException(
+                status_code=503, detail="The chat could not be deleted yet"
+            ) from error
         except ValueError as error:
             raise HTTPException(
                 status_code=422, detail="Invalid conversation id"

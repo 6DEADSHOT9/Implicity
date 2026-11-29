@@ -87,14 +87,20 @@ does: they reach the published port through `host.docker.internal`, and no gate 
 from your browser (ADR 0030). Implicity's tool server (`/mcp`) is reachable only on the stack's
 internal network, never through a published port; Hermes calls it there without the passcode.
 
-A temporary chat is deleted when you leave it, and the app asks the Agent to delete its Hermes
-session and stored answers too. Hermes v0.23.4 has two delete calls for this (`DELETE
-/api/sessions/{id}` and `DELETE /v1/responses/{id}`); the Agent keeps the ids it sees during each
-turn, because Hermes cannot look them up by conversation. If Hermes cannot delete (it is down, or a
-turn is still running), the app's own copy is deleted anyway and Hermes keeps its own, which it does
-not clear soon: it holds only the newest 100 stored answers, and clears old sessions only when its
-`sessions.auto_prune` setting is on, which is off by default (90 days when on). Until then
-the text of that chat stays in the `hermes-data` volume; this is the limit of what the app can promise.
+A temporary chat is deleted when you leave it, and a daily cleanup removes any left older than a
+day. The app first hands the chat to the Agent, which deletes the chat's Hermes session and stored
+answers too. Hermes v0.23.4 has two delete calls for this (`DELETE /api/sessions/{id}` and `DELETE
+/v1/responses/{id}`) and cannot look the ids up by conversation, so the Agent keeps the ids it sees
+during each turn. Hermes's own clean-up does not help: its session auto-prune is off by default, and
+turning it on would also prune your ordinary chats, so the app does not rely on it. Instead the
+Agent keeps a record of every Hermes delete that is not yet confirmed and retries it at startup and
+once a day while the app runs, until Hermes confirms or says the session is gone. A leave during a
+turn, before Hermes has said which session it made, is recorded the same way, and the id is deleted
+once it is known. Your ordinary chats are never touched. What this guarantees: while the app runs,
+the text of a temporary chat leaves Hermes after at most one day of Hermes being reachable (a turn
+Hermes is still running when it is retried waits for the next retry). It does not guarantee anything
+while Hermes is unreachable, and the bytes are only gone from Hermes's database file when Hermes
+reuses its free space. Backups never contain a temporary chat or its Agent mapping.
 
 PostHog serves plain HTTP only on a loopback-bound port; its secure redirect and
 secure cookies are disabled for this local-only endpoint. The capture proxy routes

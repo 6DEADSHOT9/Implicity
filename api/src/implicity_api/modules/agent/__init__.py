@@ -16,6 +16,7 @@ import httpx
 
 from implicity_api.models.agent import (
     AgentSession,
+    PendingDeletion,
     QuotaLog,
 )
 from implicity_api.models.agent import (
@@ -232,27 +233,56 @@ class HermesAgent:
             self._store.put(session)
 
     def delete_conversation(self, conversation_id: str) -> bool:
-        """Delete a conversation's Hermes session, stored answers and this row.
+        """Take over deleting a conversation's Hermes session and stored answers.
 
-        Hermes v0.23.4 has two delete calls and no way to find a conversation's ids,
-        so the ids seen during each turn are kept in the row. The row goes whatever
-        Hermes answers; False means Hermes kept something, which its own retention
-        clears (README, Temporary chat). Never raises for a Hermes failure.
+        What Hermes needs is moved, with the conversation's id, into a pending
+        record before the mapping is deleted, so a stop at any point leaves
+        something to finish from. True when Hermes confirmed everything; False
+        keeps the record, and `retry_pending_deletions` goes on until it does.
+        Never raises for a Hermes failure.
         """
         conversation_id = str(uuid.UUID(conversation_id))
         self.cancel(conversation_id)
-        row = self._store.get(AgentSession, conversation_id)
-        if row is None:
+        if self._store.get(PendingDeletion, conversation_id) is None:
+            self._store.put(
+                PendingDeletion(
+                    id=conversation_id,
+                    session_id=None,
+                    data={"hermes_session_ids": [], "hermes_response_ids": []},
+                )
+            )
+        mapped = self._store.delete(AgentSession, conversation_id)
+        if mapped:
+            self._add_ids(
+                PendingDeletion,
+                conversation_id,
+                mapped.get("hermes_session_ids", []),
+                mapped.get("hermes_response_ids", []),
+            )
+        return self._clear_pending(conversation_id)
+
+    def retry_pending_deletions(self) -> int:
+        """Try every pending Hermes delete again; how many are now finished."""
+        return sum(
+            self._clear_pending(row.id) for row in self._store.list(PendingDeletion)
+        )
+
+    def _clear_pending(self, conversation_id: str) -> bool:
+        pending = self._store.get(PendingDeletion, conversation_id)
+        if pending is None:
             return True
-        paths = [
-            f"/v1/responses/{quote(response_id, safe='')}"
-            for response_id in row.data.get("hermes_response_ids", [])
+        sessions = list(pending.data.get("hermes_session_ids", []))
+        responses = list(pending.data.get("hermes_response_ids", []))
+        targets = [
+            ("hermes_response_ids", item, f"/v1/responses/{quote(item, safe='')}")
+            for item in responses
         ] + [
-            f"/api/sessions/{quote(session_id, safe='')}"
-            for session_id in row.data.get("hermes_session_ids", [])
+            ("hermes_session_ids", item, f"/api/sessions/{quote(item, safe='')}")
+            for item in sessions
         ]
-        deleted = not paths or bool(self._api_key)
-        for path in paths if deleted else []:
+        done: set[tuple[str, str]] = set()
+        confirmed = bool(self._api_key) or not targets
+        for key, item, path in targets if self._api_key else []:
             try:
                 response = httpx.delete(
                     f"{self._base_url}{path}",
@@ -261,34 +291,68 @@ class HermesAgent:
                 )
             except httpx.HTTPError:
                 # Hermes is not answering: asking again for each id would only wait.
-                deleted = False
+                confirmed = False
                 break
             # Already gone counts as deleted; a running turn (409) or an error does not.
-            if response.status_code != 404 and not response.is_success:
-                deleted = False
-        self._store.delete(AgentSession, conversation_id)
-        return deleted
+            if response.status_code == 404 or response.is_success:
+                done.add((key, item))
+            else:
+                confirmed = False
+        with self._active_lock:
+            in_flight = conversation_id in self._active
+        # A turn running at the leave may still be told its ids: keep the record.
+        confirmed = confirmed and not in_flight
+        if confirmed:
+            self._store.delete(PendingDeletion, conversation_id)
+            return True
+        if done:
+            self._store.update(
+                PendingDeletion,
+                conversation_id,
+                lambda row: setattr(
+                    row,
+                    "data",
+                    {
+                        key: [i for i in row.data.get(key, []) if (key, i) not in done]
+                        for key in ("hermes_session_ids", "hermes_response_ids")
+                    },
+                ),
+            )
+        return False
+
+    def _add_ids(
+        self,
+        model: type,
+        conversation_id: str,
+        session_ids: list[str],
+        response_ids: list[str],
+    ) -> bool:
+        """Add Hermes ids to an existing row; never creates one."""
+
+        def add(row: Any) -> None:
+            data = dict(row.data)
+            for key, ids in (
+                ("hermes_session_ids", session_ids),
+                ("hermes_response_ids", response_ids),
+            ):
+                known = data.get(key, [])
+                data[key] = [*known, *(i for i in dict.fromkeys(ids) if i not in known)]
+            row.data = data
+
+        return self._store.update(model, conversation_id, add)
 
     def _remember_hermes_ids(
         self, conversation_id: str, session_id: str | None, response_id: str | None
     ) -> None:
-        """Keep what a later delete needs. A deleted row stays deleted."""
-        row = self._store.get(AgentSession, conversation_id)
-        if row is None:
+        """Keep what a later delete needs, on the row if there is one, else on the
+        pending record of a chat that was left meanwhile. Nothing is ever created."""
+        sessions = [session_id] if session_id else []
+        responses = [response_id] if response_id else []
+        if not (sessions or responses):
             return
-        data = dict(row.data)
-        for key, value in (
-            ("hermes_session_ids", session_id),
-            ("hermes_response_ids", response_id),
-        ):
-            known = data.get(key, [])
-            if value and value not in known:
-                data[key] = [*known, value]
-        if data != row.data:
-            # shortcut: a leave between this read and write could bring the row back,
-            # leaving ids Hermes's retention then clears; upgrade if that ever shows.
-            row.data = data
-            self._store.put(row)
+        for model in (AgentSession, PendingDeletion):
+            if self._add_ids(model, conversation_id, sessions, responses):
+                return
 
     def cancel(self, conversation_id: str) -> None:
         with self._active_lock:
@@ -538,6 +602,12 @@ class HermesAgent:
                     json=payload,
                 ) as response:
                     response.raise_for_status()
+                    # Known at once, so a leave during the turn still finds the session.
+                    self._remember_hermes_ids(
+                        conversation_id,
+                        response.headers.get("x-hermes-session-id"),
+                        None,
+                    )
                     lines = response.aiter_lines().__aiter__()
                     data_lines = []
                     read_task = asyncio.create_task(anext(lines))

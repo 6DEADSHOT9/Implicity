@@ -2,6 +2,7 @@ import json
 from typing import Any
 
 from sqlalchemy import JSON, event, literal, select, update
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
@@ -18,6 +19,7 @@ from implicity_api.models.metadata import METADATA
 from implicity_api.stores.app import (
     delete_temporary_conversations,
     delete_unattached_message_specs_before,
+    temporary_conversation_ids,
 )
 
 TABLE_OWNERS = {
@@ -214,22 +216,49 @@ class ModuleStore:
             raise PermissionError("Only the app store owns message specs")
         return delete_unattached_message_specs_before(cutoff, self.__engine)
 
-    def delete(self, model: type, row_id: str) -> bool:
-        """Delete one row of the module's own table; True when there was one."""
+    def update(self, model: type, row_id: str, change: Any) -> bool:
+        """Change an existing row of the module's own table, never create one.
+
+        False when there is no such row, including one deleted while this ran.
+        """
+        _check_model(model, self.__owner)
+        try:
+            with self._session() as session, session.begin():
+                row = session.execute(
+                    select(model).where(model.id == row_id).with_for_update()
+                ).scalar_one_or_none()
+                if row is None:
+                    return False
+                change(row)
+                session.flush()
+        except StaleDataError:
+            return False
+        return True
+
+    def delete(self, model: type, row_id: str) -> dict | None:
+        """Delete one row of the module's own table; its data, or None if none."""
         _check_model(model, self.__owner)
         with self._session() as session, session.begin():
-            row = session.get(model, row_id)
-            if row is not None:
-                session.delete(row)
-            return row is not None
+            return session.execute(
+                sa_delete(model).where(model.id == row_id).returning(model.data)
+            ).scalar_one_or_none()
+
+    def temporary_conversation_ids(
+        self, *, conversation_ids: list[str] | None = None, before: str | None = None
+    ) -> list[str]:
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns conversations")
+        return temporary_conversation_ids(
+            self.__engine, conversation_ids=conversation_ids, before=before
+        )
 
     def delete_temporary_conversations(
-        self, *, conversation_id: str | None = None, before: str | None = None
+        self, *, conversation_ids: list[str] | None = None, before: str | None = None
     ) -> list[str]:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns conversations")
         return delete_temporary_conversations(
-            self.__engine, conversation_id=conversation_id, before=before
+            self.__engine, conversation_ids=conversation_ids, before=before
         )
 
     def _validate(self, row: Any) -> None:

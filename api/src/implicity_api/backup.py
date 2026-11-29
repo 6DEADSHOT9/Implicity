@@ -13,6 +13,7 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
 
 from implicity_api.db import database_url
+from implicity_api.stores.agent_snapshot import discard_agent_records
 from implicity_api.stores.app import delete_temporary_conversations
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,9 @@ def _scrub(snapshot: Path) -> None:
     try:
         tables = set(inspect(engine).get_table_names())
         if {"conversations", "messages", "message_specs"} <= tables:
-            delete_temporary_conversations(engine)
+            removed = delete_temporary_conversations(engine)
+            # The Agent's mapping of those chats goes with them.
+            discard_agent_records(engine, removed)
     finally:
         engine.dispose()
     with closing(sqlite3.connect(snapshot)) as copy:
