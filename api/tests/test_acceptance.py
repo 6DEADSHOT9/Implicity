@@ -905,7 +905,7 @@ def test_setup_reads_the_same_forms_the_runner_does(tmp_path):
 def test_setup_under_the_runners_environment_prints_a_pinned_sign_in(
     tmp_path,
 ):
-    # The runner gives setup the Stack's environment; a caller's own selection must not win.
+    # The runner gives setup the Stack's environment; a caller's selection must not win.
     stack = retained(tmp_path)
     ambient = {
         "COMPOSE_PROJECT_NAME": "someone-else",
