@@ -44,9 +44,19 @@ def flow(*, reply=False):
     return events
 
 
-def check(events, reply=False):
+REGISTRY = Path(__file__).resolve().parents[2] / "contracts/generated/components"
+VOCABULARY = acceptance.load_vocabulary(REGISTRY / "registry.json")
+TOKEN = "phc_test"  # the fixture's project token; real ones are never committed
+
+
+def check(events, reply=False, token=TOKEN):
     return acceptance.problems(
-        events, conversation_id=CHAT, completed_reply=reply, typed=TYPED
+        events,
+        conversation_id=CHAT,
+        completed_reply=reply,
+        typed=TYPED,
+        token=token,
+        vocabulary=VOCABULARY,
     )
 
 
@@ -166,6 +176,8 @@ def test_waiting_ends_at_once_on_a_contract_break_and_at_the_deadline_when_missi
         conversation_id=CHAT,
         completed_reply=False,
         typed=TYPED,
+        token=TOKEN,
+        vocabulary=VOCABULARY,
         timeout=60,
         pause=60,
     )
@@ -177,6 +189,8 @@ def test_waiting_ends_at_once_on_a_contract_break_and_at_the_deadline_when_missi
         conversation_id=CHAT,
         completed_reply=False,
         typed=TYPED,
+        token=TOKEN,
+        vocabulary=VOCABULARY,
         timeout=0,
         pause=0,
     )
@@ -265,3 +279,44 @@ def test_overlapping_runs_each_remove_only_their_own_key_without_false_leaks():
             len(shell.keys) == 3
         )  # the inner run left, the outer run's key is still there
     assert shell.keys == ["k0", "k1"]
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    ["walrus-ledger-5528.txt", "api_key=sk-live-abc123", "Remember zebra-quartz-7741"],
+)
+def test_a_file_name_or_key_cannot_hide_in_the_distinct_id(hidden):
+    events = flow()
+    events[2]["properties"]["distinct_id"] = hidden
+    assert any("distinct_id" in line for line in check(events))
+
+
+def test_every_event_of_a_session_has_the_one_sdk_generated_distinct_id():
+    events = flow()
+    other = "01a227ee-a810-7dd2-b549-599b5f642212"
+    events[2]["properties"]["distinct_id"] = other  # a well-formed id, but a second one
+    assert any("distinct_id" in line for line in check(events))
+
+
+@pytest.mark.parametrize("token", ["phc_other", "", None])
+def test_the_token_must_be_the_projects_own(token):
+    events = flow()
+    assert any("token" in line for line in check(events, token="phc_wrong"))
+    events[1]["properties"]["token"] = token
+    assert any("token" in line for line in check(events))
+
+
+def test_a_component_or_slot_the_registry_does_not_declare_fails():
+    shown = copy.deepcopy(SAMPLE["component_shown"])
+    declared = [{"event": "component_shown", "properties": shown}]
+    assert check(flow() + declared) == []  # AppShell is declared
+    for component, slot in (("Bogus", None), ("AppShell", "nope")):
+        bad = copy.deepcopy(SAMPLE["component_seen"])
+        bad["component"] = component
+        if slot:
+            bad["slot"] = slot
+        found = check(flow() + [{"event": "component_seen", "properties": bad}])
+        assert any("declare" in line for line in found), found
+    good = copy.deepcopy(SAMPLE["component_seen"])
+    good |= {"component": "AppShell", "slot": "main"}
+    assert check(flow() + [{"event": "component_seen", "properties": good}]) == []

@@ -25,6 +25,10 @@ EVENT = Draft202012Validator(
 )
 # The store adds these to what the browser sent; the contract describes the rest.
 ADDED_BY_STORE = {"distinct_id", "token"}
+# What the browser SDK generates for the person: a version 7 UUID, one per session.
+DISTINCT_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
 # Documented store metadata: the only `$` properties allowed, each in its own shape.
 STORE_METADATA = {
     "$ip": re.compile(r"[0-9a-fA-F:.]{3,45}"),
@@ -186,12 +190,31 @@ def expected_events(completed_reply: bool) -> list[str]:
     return names + ["answer_shown", "turn_summary"] * completed_reply
 
 
+def load_vocabulary(registry: Path) -> dict[str, list[str]]:
+    """The component and slot ids the registry declares; the schema checks only their form."""
+    catalogue = json.loads(registry.read_text())["catalogue"]
+    return {entry["name"]: list(entry["slots"]) for entry in catalogue}
+
+
+def expectations(values: dict[str, str], directory: Path) -> dict:
+    """What stored events are held to besides the contract: the project's own token, and
+    the component and slot ids the registry declares."""
+    return {
+        "token": values.get("VITE_POSTHOG_API_KEY", ""),
+        "vocabulary": load_vocabulary(
+            directory / "contracts/generated/components/registry.json"
+        ),
+    }
+
+
 def problems(
     events: list[dict],
     *,
     conversation_id: str,
     completed_reply: bool,
     typed: list[str],
+    token: str,
+    vocabulary: dict[str, list[str]],
 ) -> list[str]:
     """What is wrong with the stored events; an empty list means they pass.
 
@@ -199,8 +222,26 @@ def problems(
     what was typed or read, and the flow's own events must all be there.
     """
     found = []
+    people = {item["properties"].get("distinct_id") for item in events}
+    if len(people) > 1:
+        found.append(f"distinct_id is not one value for the session: {len(people)}")
     for item in events:
         event, sent = item["event"], item["properties"]
+        if not token or sent.get("token") != token:
+            found.append(f"{event}: token is not the project's own")
+        who = sent.get("distinct_id")
+        if not isinstance(who, str) or not DISTINCT_ID.fullmatch(who):
+            found.append(f"{event}: distinct_id is not an SDK-generated id")
+        component = sent.get("component")
+        if component is not None and component not in vocabulary:
+            found.append(f"{event}: component {component!r} is not declared")
+        elif component is not None and sent.get("slot") not in (
+            None,
+            *vocabulary[component],
+        ):
+            found.append(
+                f"{event}: slot {sent['slot']!r} is not declared by {component}"
+            )
         body = {
             key: value
             for key, value in sent.items()
@@ -241,6 +282,8 @@ def wait_for_events(
     conversation_id: str,
     completed_reply: bool,
     typed: list[str],
+    token: str,
+    vocabulary: dict[str, list[str]],
     timeout: float = 150,
     pause: float = 3,
 ) -> tuple[list[dict], list[str]]:
@@ -253,6 +296,8 @@ def wait_for_events(
             conversation_id=conversation_id,
             completed_reply=completed_reply,
             typed=typed,
+            token=token,
+            vocabulary=vocabulary,
         )
         only_missing = all(line.startswith("missing ") for line in found)
         if not found or not only_missing or time.monotonic() > deadline:

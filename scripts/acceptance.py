@@ -564,7 +564,9 @@ def check_events(stack: Stack, values: dict[str, str], web: str):
             run = json.loads(run_file.read_text())
             stored, found = events.wait_for_events(
                 client, project, run["sessionId"], conversation_id=run["conversationId"],
-                completed_reply=run["completedReply"], typed=TYPED + run.get("shown", []),
+                completed_reply=run["completedReply"],
+                **events.expectations(values, stack.directory),
+                typed=TYPED + run.get("shown", []),
             )  # fmt: skip
     except (
         Exception

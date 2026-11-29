@@ -675,6 +675,9 @@ def test_check_4_leaves_the_stack_with_the_keys_it_started_with(
 
     monkeypatch.setattr(acceptance, "browser", browser)
     monkeypatch.setattr(acceptance.events, "wait_for_events", wait)
+    monkeypatch.setattr(
+        acceptance.events, "expectations", lambda *a: {"token": "t", "vocabulary": {}}
+    )
     status, detail = acceptance.check_events(stack, VALUES, "http://127.0.0.1:1")
     assert status == ("PASS" if outcome == "passes" else "FAIL"), detail
     assert stack.shell.keys == ["owners-key"]
