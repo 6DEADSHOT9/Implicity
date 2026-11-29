@@ -544,7 +544,7 @@ Each module owns its tables in SQLite, and no module reads another's.
 | Engine | `decisions`, `explicit_settings`, `locks`, `excluded_sessions`, `layout_revisions` | Beliefs are not stored; they are recomputed |
 | Memory | `memory_items`, `projects`, `drafts`, `inferences`, `typing_profiles`, `guest_patterns`, `consent` | Drafts expire after 30 days, states after 1 day, patterns after 30. `consent` holds the person's three onboarding choices, which govern this module's features |
 | App | `conversations`, `messages`, `message_specs`, `kinds`, `looks`, `widgets`, `schedules`, `workflows`, `files` | `files` holds metadata; bodies live on a local volume. Unattached message specs are discarded after 1 day. A temporary chat's conversation and messages are marked temporary, never listed, deleted when the person leaves the chat, and any left older than 1 day are discarded |
-| Agent | `agent_sessions`, `quota_log`, `quota_settings` | Maps conversations to Hermes sessions with their instructions; logs tokens per turn; holds the person's quota limits |
+| Agent | `agent_sessions`, `quota_log`, `quota_settings` | Maps conversations to Hermes sessions with their instructions; logs tokens per turn; holds the person's quota limits. When the App deletes a temporary chat, it asks the Agent through its public interface to delete that conversation's Hermes session and its `agent_sessions` row |
 
 **Rules.**
 
