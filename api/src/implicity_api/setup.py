@@ -357,6 +357,15 @@ def _hermes_value(key: str):
         return None
 
 
+def _hermes_unset(key: str) -> None:
+    """Remove a setting. One already gone counts as removed, as it does on a rerun."""
+    try:
+        _hermes("config", "unset", key)
+    except subprocess.CalledProcessError:
+        if _hermes_value(key) is not None:
+            raise
+
+
 def _hermes_config_is_newer_than_gateway() -> bool:
     """A change saved but never loaded, say by a setup that was interrupted."""
     return (
@@ -385,7 +394,7 @@ def _configure_hermes() -> str:
     }.items():
         if current.get(key) != value:
             if value is None:
-                _hermes("config", "unset", f"model.{key}")
+                _hermes_unset(f"model.{key}")
             else:
                 _hermes("config", "set", f"model.{key}", value)
             changed = True

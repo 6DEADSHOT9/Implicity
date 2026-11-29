@@ -848,9 +848,13 @@ class FakeHermes:
             for part in parents:
                 node = node.setdefault(part, {})
             if command[1] == "unset":
-                node.pop(leaf, None)
+                if leaf not in node:
+                    raise subprocess.CalledProcessError(1, args)
+                node.pop(leaf)
             else:
                 node[leaf] = {"true": True}.get(command[3], command[3])
+                if command[2] == "model.provider":
+                    node.pop("base_url", None)  # as the real CLI does
             return ""
         if command[:2] == ["mcp", "list"]:
             entry = self._get("mcp_servers.implicity")
@@ -944,3 +948,12 @@ def test_setup_names_the_sign_in_for_the_configured_provider():
         command
         == "docker compose exec hermes hermes auth add openai-codex --type oauth"
     )
+
+
+def test_setting_the_provider_clears_the_endpoint_so_unsetting_it_after_is_fine(
+    fake_hermes,
+):
+    # Hermes itself drops model.base_url when the provider changes; the later unset has nothing to do.
+    assert "base_url" in fake_hermes.config["model"]
+    assert setup._configure_hermes() == "openai-codex"
+    assert fake_hermes.config["model"] == {"provider": "openai-codex"}
