@@ -1,4 +1,4 @@
-.PHONY: install lint lint-python lint-typescript test test-python test-typescript contracts-generate contracts-check contracts-runtime-check registry-generate registry-check token-styles-check up-development up-production down compose-api-check compose-smoke compose-access-smoke postgres-storage-check setup acceptance acceptance-stack
+.PHONY: install lint lint-python lint-typescript test test-python test-typescript contracts-generate contracts-check contracts-runtime-check registry-generate registry-check token-styles-check up-development up-production down compose-api-check compose-smoke compose-access-smoke postgres-storage-check setup acceptance acceptance-stack acceptance-down
 
 PNPM = npx --yes pnpm@12.23.0
 NODE = node
@@ -77,3 +77,6 @@ acceptance:
 
 acceptance-stack:
 	uv run --locked python scripts/acceptance.py stack
+
+acceptance-down:
+	uv run --locked python scripts/acceptance.py teardown

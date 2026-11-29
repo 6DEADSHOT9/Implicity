@@ -718,3 +718,100 @@ def test_the_render_prompt_asks_in_plain_words_and_does_not_hand_over_the_spec_s
         word in prompt for word in ("{", "registry_version", "elements", "root")
     )
     assert "card" in prompt.lower() or "table" in prompt.lower()
+
+
+class Foreign(Exception):
+    pass
+
+
+def foreign_stack(tmp_path, monkeypatch):
+    stack = retained(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        stack,
+        "owned",
+        lambda: (
+            False,
+            "container 0123456789ab of project p was started in '/elsewhere'",
+        ),
+    )
+    monkeypatch.setattr(
+        stack, "compose", lambda *a, **k: calls.append(a) or pytest.fail("touched it")
+    )
+    return stack, calls
+
+
+def test_a_refused_teardown_names_the_container_and_suggests_no_destructive_command(
+    tmp_path, monkeypatch
+):
+    stack, calls = foreign_stack(tmp_path, monkeypatch)
+    outcome = stack.teardown()
+    assert outcome.refused and outcome != "removed" and not calls
+    text = acceptance.handoff(stack, stack.directory, kept=False, outcome=outcome)
+    assert "0123456789ab" in text and str(stack.directory) in text
+    assert "docker" not in text and "--volumes" not in text
+    assert "make acceptance-down" not in text  # nothing to retry: it is not this run's
+    assert stack.directory.exists()
+
+
+def test_a_stack_left_for_a_sign_in_is_checked_before_any_command_is_printed(
+    tmp_path, monkeypatch
+):
+    stack, calls = foreign_stack(tmp_path, monkeypatch)
+    text = acceptance.handoff(stack, stack.directory, kept=True, outcome=None)
+    assert "0123456789ab" in text and "docker" not in text
+    assert "--volumes" not in text and "acceptance-down" not in text
+
+
+def test_a_failed_removal_keeps_the_clone_and_retries_through_the_ownership_check(
+    tmp_path, monkeypatch
+):
+    stack = retained(tmp_path)
+    monkeypatch.setattr(stack, "owned", lambda: (True, ""))
+    failed = subprocess.CompletedProcess([], 1, "", "")
+    monkeypatch.setattr(stack, "compose", lambda *a, **k: failed)
+    outcome = stack.teardown()
+    assert not outcome.refused and outcome != "removed"
+    text = acceptance.handoff(stack, stack.directory, kept=False, outcome=outcome)
+    assert "make acceptance-down" in text and str(stack.directory) in text
+    assert "--volumes" not in text  # the retry is the checked entry, not a raw command
+    kept = acceptance.finish(stack, stack.directory, outcome)
+    assert stack.directory.exists() and kept == outcome
+
+
+def test_a_stack_left_running_offers_a_checked_removal_and_a_pinned_stop(
+    tmp_path, monkeypatch
+):
+    stack = retained(tmp_path)
+    monkeypatch.setattr(stack, "owned", lambda: (True, ""))
+    text = acceptance.handoff(stack, stack.directory, kept=True, outcome=None)
+    assert stack.command("down", "--remove-orphans") in text
+    assert "make acceptance-down" in text and "--volumes" not in text
+
+
+def test_the_teardown_entry_point_removes_only_what_the_ownership_check_allows(
+    tmp_path, monkeypatch
+):
+    stack, calls = foreign_stack(tmp_path, monkeypatch)
+    monkeypatch.setattr(acceptance, "Stack", lambda *a, **k: stack)
+    code, text = acceptance.teardown_here(stack.directory, {})
+    assert code == 1 and not calls and "0123456789ab" in text
+
+
+def test_every_sign_in_command_setup_prints_names_the_stack_it_runs_in(monkeypatch):
+    from implicity_api import setup
+
+    monkeypatch.delenv("COMPOSE_PROJECT_NAME", raising=False)
+    monkeypatch.delenv("COMPOSE_FILE", raising=False)
+    monkeypatch.delenv("COMPOSE_ENV_FILES", raising=False)
+    assert setup.hermes_sign_in_command("openai-codex") == (
+        "docker compose exec hermes hermes auth add openai-codex --type oauth"
+    )
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", "implicity-acceptance-1")
+    monkeypatch.setenv("COMPOSE_FILE", "/tmp/implicity review/compose.yaml")
+    monkeypatch.setenv("COMPOSE_ENV_FILES", "/tmp/implicity review/.env")
+    argv = shlex.split(setup.hermes_sign_in_command("openai-codex"))
+    assert argv[:4] == ["docker", "compose", "-p", "implicity-acceptance-1"]
+    assert argv[argv.index("-f") + 1] == "/tmp/implicity review/compose.yaml"
+    assert argv[argv.index("--env-file") + 1] == "/tmp/implicity review/.env"
+    assert argv[-8:] == "exec hermes hermes auth add openai-codex --type oauth".split()

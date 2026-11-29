@@ -2,6 +2,7 @@
 
     make acceptance          fresh clone -> make setup -> checks 1 to 5 -> teardown
     make acceptance-stack    checks 2 to 5 against the stack in this directory
+    make acceptance-down     remove the stack this directory started, after checking it is its own
 
 Exit 0: every check passed. 1: a check failed. 3: nothing failed, but a check needs a person
 (the Codex sign-in is the owner's, so this script never fakes it). `make` reports 3 as
@@ -80,6 +81,20 @@ def clean_environ(base: dict[str, str], directory: Path) -> dict[str, str]:
         and not key.startswith(("COMPOSE_", "VITE_", "IMPLICITY_"))
         and key != "VIRTUAL_ENV"
     }
+
+
+class Outcome(str):
+    """What a teardown did. `refused` marks one that touched nothing because the project's
+    containers belong to another directory: there is then nothing to retry or suggest."""
+
+    refused = False
+    why = ""
+
+
+def refusal(why: str) -> Outcome:
+    outcome = Outcome(f"left in place, not this run's: {why}")
+    outcome.refused, outcome.why = True, why
+    return outcome
 
 
 class Stack:
@@ -244,21 +259,21 @@ class Stack:
                 f"Compose project {self.project} already has resources: {found}"
             )
 
-    def teardown(self) -> str:
+    def teardown(self) -> Outcome:
         """Remove this run's own resources, after checking they are its own and that all went."""
         ok, why = self.owned()
         if not ok:
-            return f"left in place, not this run's: {why}"
+            return refusal(why)
         done = self.compose(
             "down", "--volumes", "--remove-orphans", "--rmi", "local", check=False
         )
         if done.returncode:
-            return (
+            return Outcome(
                 f"teardown failed (compose exited {done.returncode}); resources remain"
             )
         if left := self.existing():
-            return f"teardown left resources behind: {left}"
-        return "removed"
+            return Outcome(f"teardown left resources behind: {left}")
+        return Outcome("removed")
 
 
 def finish(stack: Stack, clone: Path, outcome: str) -> str:
@@ -266,6 +281,44 @@ def finish(stack: Stack, clone: Path, outcome: str) -> str:
     if outcome == "removed":
         shutil.rmtree(clone, ignore_errors=True)
     return outcome
+
+
+def handoff(stack: Stack, clone: Path, kept: bool, outcome: str | None) -> str:
+    """What to tell the person once the run is over. Nothing destructive is ever suggested for a
+    project whose containers are not this clone's, and removal is offered only through
+    `make acceptance-down`, which runs the same ownership check as automatic cleanup."""
+    if outcome is None:
+        ok, why = stack.owned()
+        outcome = Outcome("") if ok else refusal(why)
+    if outcome.refused:
+        return (
+            f"Not touching Compose project {stack.project}: {outcome.why}.\n"
+            f"The clone is kept at {clone}. No command is suggested for that project."
+        )
+    retry = f"cd {shlex.quote(str(clone))} && make acceptance-down"
+    if kept:
+        return (
+            "The stack is left running, for the sign-in. To stop it and keep its data, run\n"
+            f"{stack.command('down', '--remove-orphans')}\n"
+            f"To remove it all, run\n{retry}"
+        )
+    if outcome == "removed":
+        return "Teardown: removed"
+    return (
+        f"Teardown: {outcome}\nThe clone is kept at {clone}. To try again, run\n{retry}"
+    )
+
+
+def teardown_here(directory: Path, environ) -> tuple[int, str]:
+    """`make acceptance-down`: remove the stack this directory started, if it is really its own."""
+    stack = Stack(directory, resolve_project(directory, environ))
+    outcome = stack.teardown()
+    if outcome == "removed":
+        return (
+            0,
+            f"Removed Compose project {stack.project}. Delete {directory} when you are done.",
+        )
+    return 1, handoff(stack, directory, kept=False, outcome=outcome)
 
 
 def resolve_project(directory: Path, environ) -> str:
@@ -652,20 +705,9 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
         print(
             f"\nClone: {clone}\nCompose project: {project}  web http://127.0.0.1:{web}"
         )
-        if keep or any(status == HUMAN for status, _ in results.values()):
-            print(
-                "The stack is left running, for the sign-in. To stop it and keep its data, run\n"
-                f"{stack.command('down', '--remove-orphans')}\n"
-                "To remove it all, run\n"
-                f"{stack.command('down', '--volumes', '--remove-orphans')}\n"
-                "and then delete the directory."
-            )
-        else:
-            outcome = finish(stack, clone, stack.teardown())
-            print(f"Teardown: {outcome}")
-            if outcome != "removed":
-                print(f"The clone is kept at {clone}. Remove the stack with\n"
-                      f"{stack.command('down', '--volumes', '--remove-orphans')}")  # fmt: skip
+        kept = keep or any(status == HUMAN for status, _ in results.values())
+        outcome = None if kept else finish(stack, clone, stack.teardown())
+        print(handoff(stack, clone, kept, outcome))
 
 
 def report(results: dict[str, tuple[str, str]]) -> int:
@@ -679,11 +721,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("mode", choices=["fresh", "stack"])
+    parser.add_argument("mode", choices=["fresh", "stack", "teardown"])
     parser.add_argument(
         "--keep", action="store_true", help="leave the fresh stack running"
     )
     arguments = parser.parse_args()
+    if arguments.mode == "teardown":
+        code, text = teardown_here(ROOT, os.environ)
+        print(text)
+        return code
     if arguments.mode == "stack":
         values = parse_env((ROOT / ".env").read_text())
         stack = Stack(ROOT, resolve_project(ROOT, os.environ))

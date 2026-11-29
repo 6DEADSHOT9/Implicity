@@ -2,6 +2,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -297,7 +298,22 @@ def hermes_model() -> dict:
 
 
 def hermes_sign_in_command(provider: str) -> str:
-    return f"docker compose exec hermes hermes auth add {provider} --type oauth"
+    """The command to sign Hermes in, naming the stack setup is running against.
+
+    Setup runs under the Compose selection it was given, and a command pasted later from
+    another shell would run under that shell's. The project, file and dotenv it was given
+    are written into the command, so it cannot reach another stack.
+    """
+    given = {
+        "-p": os.environ.get("COMPOSE_PROJECT_NAME"),
+        "-f": os.environ.get("COMPOSE_FILE"),
+        "--env-file": os.environ.get("COMPOSE_ENV_FILES"),
+    }
+    pinned = [part for flag, value in given.items() if value for part in (flag, value)]
+    return shlex.join(
+        ["docker", "compose", *pinned, "exec", "hermes", "hermes", "auth", "add"]
+        + [provider, "--type", "oauth"]
+    )
 
 
 def _auth_status(provider: str) -> str:
