@@ -190,7 +190,7 @@ def expected_events(completed_reply: bool) -> list[str]:
     return names + ["answer_shown", "turn_summary"] * completed_reply
 
 
-def load_vocabulary(registry: Path) -> dict[str, list[str]]:
+    """The component and slot ids the registry declares (the schema checks their form)."""
     """The component and slot ids the registry declares; the schema checks only their form."""
     catalogue = json.loads(registry.read_text())["catalogue"]
     return {entry["name"]: list(entry["slots"]) for entry in catalogue}
