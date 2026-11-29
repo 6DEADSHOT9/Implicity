@@ -15,6 +15,8 @@ const documented = [...new Set([...listed.matchAll(/^\| ([A-Z]\w+) \|/gm)].map((
 const looks = [defaultLook, focusedLook, notebookLook];
 // An empty tray draws nothing. Its card and a mounted preview are still required; its content and size are not.
 const drawsNothing = new Set(["AttachmentTray/empty"]);
+// This preview is a toast: the skeleton draws it through the preview's notification host, not in its own root.
+const inNotificationHost = ["ChangeNotice/toast"];
 const devices = { desktop: 1440, tablet: 800 } as const;
 
 test("the documented list is the 39 skeletons", () => expect(documented).toHaveLength(39));
@@ -60,7 +62,9 @@ async function problems(page: Page, expected: Map<string, string[]>, look: (type
             const shown = { checkVisibilityCSS: true, checkOpacity: true } as const;
             if (!frame.checkVisibility(shown) || frame.getBoundingClientRect().height < 2) why.push("preview frame is not visible");
             if (!root?.childElementCount || root.getBoundingClientRect().height < 1) why.push("no content");
-            else if (!root.checkVisibility(shown) || [...root.children].every((child) => !(child as HTMLElement).checkVisibility(shown))) why.push("content is hidden");
+            // The skeleton's own elements, not the notification host or anything else in the frame.
+            const own = [...(root?.querySelector("[data-skeleton-root]")?.children ?? [])] as HTMLElement[];
+            if (own.length ? !own.some((child) => child.checkVisibility(shown)) : !wanted.inNotificationHost.includes(key)) why.push("skeleton is hidden or rendered nothing");
           }
           const style = html ? getComputedStyle(html) : undefined;
           const wrong = Object.entries(wanted.tokens).filter(([name, value]) => style?.getPropertyValue(`--${name}`).trim() !== value).map(([name]) => name);
@@ -71,7 +75,7 @@ async function problems(page: Page, expected: Map<string, string[]>, look: (type
     }
     for (const key of seen.keys()) if (!wanted.expected.some(([skeleton, states]) => states.some((state) => key === `${skeleton}/${state}`))) found.push(`${key}: not documented`);
     return found;
-  }, { expected: [...expected], signature, width: devices[device], drawsNothing: [...drawsNothing], tokens: look[mode] as Record<string, string> });
+  }, { expected: [...expected], signature, width: devices[device], drawsNothing: [...drawsNothing], inNotificationHost, tokens: look[mode] as Record<string, string> });
 }
 
 for (const look of looks) {
