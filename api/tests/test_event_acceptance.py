@@ -215,7 +215,9 @@ VALUES = {"POSTHOG_PROJECT_ID": "7", "POSTHOG_PORT": "18999"}
 def test_a_query_only_key_is_made_for_the_run_and_deleted_after_it_passes():
     shell = Shell()
     with acceptance.scoped_query_client(shell, VALUES) as (client, project):
-        assert len(shell.keys) == 3 and shell.keys[-1].startswith("Acceptance query ")
+        # The label column holds 40 characters; the live store refused a longer one.
+        assert len(shell.keys) == 3 and shell.keys[-1].startswith("acc-query-")
+        assert len(shell.keys[-1]) <= 40
         assert project == 7 and client.base_url == "http://127.0.0.1:18999"
     assert shell.keys == ["k0", "k1"]
 

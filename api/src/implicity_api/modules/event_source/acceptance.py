@@ -135,7 +135,7 @@ def scoped_query_client(compose: Compose, values: dict[str, str]):
     runs that overlap never see each other's.
     """
     project = int(values["POSTHOG_PROJECT_ID"])
-    label = f"Acceptance query {uuid.uuid4()}"
+    label = f"acc-query-{uuid.uuid4().hex[:24]}"  # the store allows 40 characters
     base = f"http://127.0.0.1:{values.get('POSTHOG_PORT', '18000')}"
     try:
         out = _shell(
