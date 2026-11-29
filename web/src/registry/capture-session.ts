@@ -283,6 +283,18 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
 
 export type SessionHolder = ReturnType<typeof createSessionHolder>;
 
+/** Only the tab's page lifecycle, with no activity, timer or events: what a paused (temporary) chat keeps of `watchSession`. */
+export function watchTabLifecycle(holder: SessionHolder, target: Window = window) {
+  const onPageShow = (event: PageTransitionEvent) => { if (event.persisted) holder.reclaim(); };
+  const onPageHide = () => { holder.release(); };
+  target.addEventListener("pageshow", onPageShow);
+  target.addEventListener("pagehide", onPageHide);
+  return () => {
+    target.removeEventListener("pageshow", onPageShow);
+    target.removeEventListener("pagehide", onPageHide);
+  };
+}
+
 const activityEvents = ["pointerdown", "keydown", "touchstart", "wheel", "scroll", "click"] as const;
 
 /**

@@ -45,22 +45,37 @@ services:
       VITE_GALLERY_CAPTURE_ENABLED: ${VITE_GALLERY_CAPTURE_ENABLED:-false}
       VITE_API_TARGET: http://api-development:8000
       IMPLICITY_PROXY_SECRET: ${IMPLICITY_PROXY_SECRET:-}
-      # True only because the port below is published on this machine's loopback alone. Remove it
-      # before publishing the port to the network, or every device looks like this machine.
-      IMPLICITY_PROXY_PUBLISHED_ON_HOST_ONLY: "true"
+      IMPLICITY_HOST_GATE_SECRET: ${IMPLICITY_HOST_GATE_SECRET:?Set IMPLICITY_HOST_GATE_SECRET in .env}
     command: ["pnpm", "--filter", "@implicity/web", "dev", "--host", "0.0.0.0"]
-    ports:
-      - "127.0.0.1:${WEB_PORT:-5173}:5173"
     volumes:
       - .:/workspace
       - web-node-modules:/workspace/node_modules
       - web-package-node-modules:/workspace/web/node_modules
       - engine-react-node-modules:/workspace/engine/react/node_modules
       - engine-demo-node-modules:/workspace/engine/demo/node_modules
-    networks: [app]
+    networks: [app, host-edge]
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "node", "-e", "process.kill(1, 0)"]
+
+  # Where this machine reaches the app. Other containers on the app network reach the dev server
+  # directly and are judged by their own address, so they need the passcode.
+  web-host-gate:
+    profiles: [development]
+    image: caddy:2.10.2-alpine
+    networks: [host-edge]
+    environment:
+      IMPLICITY_HOST_GATE_SECRET: ${IMPLICITY_HOST_GATE_SECRET:?Set IMPLICITY_HOST_GATE_SECRET in .env}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:5173"
+    volumes:
+      - ./deploy/host-gate/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      web-development:
+        condition: service_started
+    healthcheck:
+      <<: *app-healthcheck
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5173/chat.html"]
 
   web-production:
     profiles: [production]
@@ -432,4 +447,5 @@ volumes:
 
 networks:
   app:
+  host-edge:
   posthog-internal:

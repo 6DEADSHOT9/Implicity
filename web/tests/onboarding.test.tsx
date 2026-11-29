@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CONSENT_KEY, FirstRun } from "../src/onboarding";
 
 const app = <p>The chat</p>;
+const interactive = "button, input, select, textarea, a[href], summary, [tabindex], [contenteditable]:not([contenteditable=false]), [role=textbox], [role=combobox], [role=radio], [role=checkbox], [role=slider], [role=spinbutton]";
 beforeEach(() => localStorage.clear());
 
 describe("first run", () => {
@@ -19,10 +20,18 @@ describe("first run", () => {
     for (const item of switches) expect(document.getElementById(item.getAttribute("aria-describedby")!)!.textContent!.length).toBeGreaterThan(0);
     for (const name of ["Memory", "Deleted drafts", "State inference"]) expect(screen.getByRole("switch", { name })).toBeTruthy();
     expect(screen.getByText(/typing profile is kept/i)).toBeTruthy();
-    // It asks nothing else: the whole set of controls is the three switches and Start.
-    const controls = [...document.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")];
-    expect(controls.map((control) => control.getAttribute("role") ?? control.tagName.toLowerCase())).toEqual(["switch", "switch", "switch", "button"]);
-    expect(controls.map((control) => control.textContent || document.querySelector(`label[for="${control.id}"]`)?.textContent)).toEqual(["Memory", "Deleted drafts", "State inference", "Start"]);
+    // It asks nothing else: every interactive control, editable ones included, is one of the three
+    // switches or Start, and the keyboard visits exactly those, in that order.
+    const named = (control: Element) => `${control.getAttribute("role") ?? (control.matches("[contenteditable]") ? "textbox" : control.tagName.toLowerCase())}:${control.getAttribute("aria-label") || control.textContent || document.querySelector(`label[for="${control.id}"]`)?.textContent}`;
+    const expected = ["switch:Memory", "switch:Deleted drafts", "switch:State inference", "button:Start"];
+    expect([...document.querySelectorAll(interactive)].map(named)).toEqual(expected);
+    const visited: string[] = [];
+    for (let stop = 0; stop < expected.length + 1; stop += 1) {
+      await user.tab();
+      if (document.activeElement === document.body) break;
+      visited.push(named(document.activeElement!));
+    }
+    expect(visited).toEqual(expected);
   });
 
   it("records the choices, then opens the app and never asks again", async () => {

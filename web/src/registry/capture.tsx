@@ -4,7 +4,7 @@ import schema from "../../../contracts/schemas/index.json" with { type: "json" }
 import type { Event } from "../contracts/generated";
 import type { SkeletonEntry } from "./define-skeleton";
 import { deviceClass, SECONDS_DECIMAL_PLACES } from "./capture-rules";
-import { createSessionHolder, safeStore, watchSession, type SessionStamp } from "./capture-session";
+import { createSessionHolder, safeStore, watchSession, watchTabLifecycle, type SessionStamp } from "./capture-session";
 
 type SharedField = "event_id" | "timestamp" | "contracts_version" | "session_id" | "conversation_id" | "kind" | "layout_version" | "registry_version" | "device_class" | "input_type";
 export type EventName = Event["name"];
@@ -170,7 +170,9 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
   }, [holder, active, temporary, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
     // Not watched inside a temporary chat: its activity is not the session's, and its idle end waits.
-    if (!holder || temporary) return;
+    // The tab still releases its session at page hide, so a reload from there keeps it.
+    if (holder && temporary) return watchTabLifecycle(holder);
+    if (!holder) return;
     captureRef.current = liveRef.current;
     const stop = watchSession(holder);
     return () => {

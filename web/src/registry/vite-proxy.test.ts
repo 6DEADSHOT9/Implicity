@@ -35,8 +35,9 @@ describe("Vite development proxy to the API", () => {
     expect(received["x-forwarded-for"]).toBeDefined();
   });
 
-  it("reports the machine itself when the port is published only on this machine", async () => {
-    const received = await route({ IMPLICITY_PROXY_SECRET: "shared-secret", IMPLICITY_PROXY_PUBLISHED_ON_HOST_ONLY: "true" });
+  it("never passes the gate's proof on to the API", async () => {
+    const received = await route({ IMPLICITY_PROXY_SECRET: "shared-secret", IMPLICITY_HOST_GATE_SECRET: "gate-secret" }, { "x-implicity-host-gate": "gate-secret" });
+    expect(received["x-implicity-host-gate"]).toBeUndefined();
     expect(received["x-forwarded-for"]).toBe("127.0.0.1");
   });
 });

@@ -1,6 +1,9 @@
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath } from "node:url";
 import { resolveConfig } from "vite";
+import { callerAddress } from "./proxy-identity";
+
+type ProxyRequest = { setHeader: (name: string, value: string) => void; removeHeader: (name: string) => void };
 
 const defaults = await resolveConfig({ configFile: false }, "serve");
 
@@ -11,13 +14,15 @@ export default {
   server: {
     fs: { deny: [...defaults.server.fs.deny, "**/data/**"] },
     // The API tells this machine from another device by the address named here, and believes it only
-    // because of the secret. Published only on this machine (compose), every caller is this machine.
+    // because of the proxy secret. Only the host gate's traffic is named as this machine.
     proxy: { "/api": {
       target: process.env.VITE_API_TARGET ?? "http://127.0.0.1:8000",
-      configure: (proxy: { on: (event: "proxyReq", listener: (request: { setHeader: (name: string, value: string) => void; removeHeader: (name: string) => void }, incoming: { socket: { remoteAddress?: string } }) => void) => void }) => proxy.on("proxyReq", (request, incoming) => {
+      configure: (proxy: { on: (event: "proxyReq", listener: (request: ProxyRequest, incoming: { headers: Record<string, string | string[] | undefined>; socket: { remoteAddress?: string } }) => void) => void }) => proxy.on("proxyReq", (request, incoming) => {
+        const proof = incoming.headers["x-implicity-host-gate"];
+        request.removeHeader("x-implicity-host-gate");
         request.removeHeader("x-implicity-proxy-secret");
         if (process.env.IMPLICITY_PROXY_SECRET) request.setHeader("x-implicity-proxy-secret", process.env.IMPLICITY_PROXY_SECRET);
-        request.setHeader("x-forwarded-for", process.env.IMPLICITY_PROXY_PUBLISHED_ON_HOST_ONLY === "true" ? "127.0.0.1" : incoming.socket.remoteAddress ?? "");
+        request.setHeader("x-forwarded-for", callerAddress(typeof proof === "string" ? proof : undefined, incoming.socket.remoteAddress ?? "", process.env.IMPLICITY_HOST_GATE_SECRET));
       }),
     } },
   },

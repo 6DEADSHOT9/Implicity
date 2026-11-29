@@ -107,9 +107,9 @@ test("real chat navigation sends closed events and shares the message's session 
   }
 });
 
-test("a temporary chat sends no event, then events resume in a stored chat", async ({ context, page }) => {
-  const temporary = "550e8400-e29b-41d4-a716-446655440052";
+async function stubTemporary(context: BrowserContext, page: Page) {
   const events = await watchEvents(context);
+  const temporary = "550e8400-e29b-41d4-a716-446655440052";
   await stubConversations(page);
   const created: unknown[] = [];
   await page.route("**/api/conversations", (route) => {
@@ -127,6 +127,11 @@ test("a temporary chat sends no event, then events resume in a stored chat", asy
       { type: "finish" },
     ].map((part) => `data: ${JSON.stringify(part)}\n\n`).join("") + "data: [DONE]\n\n",
   }));
+  return { events, created, temporary };
+}
+
+test("a temporary chat sends no event, then events resume in a stored chat", async ({ context, page }) => {
+  const { events, created, temporary } = await stubTemporary(context, page);
   await page.goto("/chat.html");
   await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
   await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(1);
@@ -150,6 +155,26 @@ test("a temporary chat sends no event, then events resume in a stored chat", asy
   expect(started[1].properties.session_id).toBe(started[0].properties.session_id);
   expect(events.filter(({ event }) => event === "session_started")).toHaveLength(1);
   expect(names.slice(names.indexOf("conversation_ended")).filter((name) => name !== "component_shown" && name !== "component_seen")).toEqual(["conversation_ended", "conversation_started"]);
+});
+
+test("reloading from a temporary chat keeps the session and sends nothing for the temporary chat", async ({ context, page }) => {
+  const { events, temporary } = await stubTemporary(context, page);
+  await page.goto("/chat.html");
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(1);
+  await page.getByRole("button", { name: "Temporary chat" }).click();
+  await expect(page.getByRole("heading", { name: "Temporary chat" })).toBeVisible();
+  const input = page.getByRole("textbox", { name: "Message" });
+  await input.fill("A private prompt");
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect(page.getByRole("article", { name: "Message" }).getByText("A private answer.")).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(2);
+  const started = events.filter(({ event }) => event === "conversation_started");
+  expect(started[1].properties.session_id).toBe(started[0].properties.session_id);
+  expect(events.filter(({ event }) => event === "session_started")).toHaveLength(1);
+  expect(events.some(({ properties }) => properties.conversation_id === temporary)).toBe(false);
 });
 
 test("native copy measures the rendered answer and code without presentation controls", async ({ context, page }) => {

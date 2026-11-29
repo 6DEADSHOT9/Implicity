@@ -97,6 +97,24 @@ describe("browser capture provider", () => {
     expect(messageSession()).toBe(events[0].session_id);
   });
 
+  it("still releases and reclaims the tab's session at page hide and restore while a temporary chat is open", async () => {
+    const tree = (temporary: boolean) => <BrowserCaptureProvider registry={registry} temporary={temporary}><Probe /></BrowserCaptureProvider>;
+    const view = render(tree(false));
+    click();
+    view.rerender(tree(true));
+    const record = () => JSON.parse(sessionStorage.getItem(TAB_SESSION_KEY)!) as { id: string; released: boolean };
+    const id = record().id;
+    act(() => { window.dispatchEvent(new Event("pagehide")); });
+    // A reload now keeps the session: the new page sees a released record and takes the same id.
+    expect(record()).toMatchObject({ id, released: true });
+    const restore = new Event("pageshow");
+    Object.defineProperty(restore, "persisted", { value: true });
+    act(() => { window.dispatchEvent(restore); });
+    expect(record()).toMatchObject({ id, released: false });
+    // Nothing was sent, and nothing about the temporary chat counted as activity.
+    expect((await sent()).map(({ name }) => name)).toEqual(["session_started", "search_used"]);
+  });
+
   it("does not count time in a temporary chat as activity", async () => {
     const tree = (temporary: boolean) => <BrowserCaptureProvider registry={registry} temporary={temporary}><Probe /></BrowserCaptureProvider>;
     const view = render(tree(false));

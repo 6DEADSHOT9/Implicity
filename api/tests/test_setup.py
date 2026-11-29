@@ -737,7 +737,9 @@ def test_provider_setup_lives_in_event_source():
     assert "posthog" not in source
 
 
-def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path):
+def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path, monkeypatch):
+    for name in ("PASSCODE", "PROXY_SECRET", "HOST_GATE_SECRET"):
+        monkeypatch.delenv(f"IMPLICITY_{name}", raising=False)
     example = Path(__file__).parents[2] / ".env.example"
     env = tmp_path / ".env"
     values = setup.ensure_env(env, example)
@@ -746,4 +748,7 @@ def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path):
     # The proxy's secret is its own, never the passcode.
     assert len(values["IMPLICITY_PROXY_SECRET"]) >= 32
     assert values["IMPLICITY_PROXY_SECRET"] != first
+    assert len(values["IMPLICITY_HOST_GATE_SECRET"]) >= 32
+    secrets = {first, values["IMPLICITY_PROXY_SECRET"]}
+    assert values["IMPLICITY_HOST_GATE_SECRET"] not in secrets
     assert setup.ensure_env(env, example)["IMPLICITY_PASSCODE"] == first

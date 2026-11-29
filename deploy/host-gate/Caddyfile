@@ -1,0 +1,7 @@
+# The only way in from this machine. It is published on loopback and shares one network with the
+# dev server, so no other container can reach it, and it proves where its traffic came from.
+:5173 {
+	reverse_proxy web-development:5173 {
+		header_up X-Implicity-Host-Gate {$IMPLICITY_HOST_GATE_SECRET}
+	}
+}
