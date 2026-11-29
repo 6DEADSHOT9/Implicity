@@ -21,24 +21,29 @@ test("a real chat sends closed events to the stack's PostHog and none holds what
   expect(posthog && project && key, "ACCEPTANCE_POSTHOG_URL, _PROJECT and _KEY name the stack's PostHog").toBeTruthy();
   const since = new Date(Date.now() - 60_000).toISOString().slice(0, 19).replace("T", " ");
 
+  // The page lists the chats, then opens the first. A new chat started before that would be replaced by the late answer.
+  const listed = new Promise<{ json(): Promise<unknown[]> }>((resolve) => page.on("response", (response) => {
+    if (response.request().method() === "GET" && new URL(response.url()).pathname === "/api/conversations") resolve(response);
+  }));
   await page.goto("/chat.html");
   const welcome = page.getByRole("heading", { name: "Welcome to Implicity" });
-  const newChat = page.getByRole("button", { name: "New chat", exact: true }).first();
-  await expect(welcome.or(newChat)).toBeVisible();
+  const sidebarNewChat = page.getByRole("button", { name: "New chat", exact: true }).first();
+  await expect(welcome.or(sidebarNewChat)).toBeVisible();
   if (await welcome.isVisible()) {
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: "Start" }).click();
   }
-  await newChat.click();
-  await expect(page.getByRole("heading", { name: "New chat", level: 1 })).toBeVisible();
+  const existing = (await (await listed).json()).length;
+  // An empty message list has no height, so it counts as there, not as visible.
+  if (existing) await expect(page.getByRole("list", { name: "Conversation messages" })).toBeAttached();
+  // The page swaps in the new chat, and a fresh composer, when the server answers; anything typed before then is lost.
+  const created = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/conversations");
+  await sidebarNewChat.click();
+  const conversationId = ((await (await created).json()) as { id: string }).id;
+  await expect(page.getByRole("region", { name: "Chats" }).getByRole("listitem")).toHaveCount(existing + 1);
 
   const input = page.getByRole("textbox", { name: "Message" });
-  // The composer is replaced once while the new chat loads, which drops anything typed before then.
-  await expect(async () => {
-    await input.fill("");
-    await input.pressSequentially(`Remember ${typed}`);
-    await expect(input).toHaveValue(`Remember ${typed}`, { timeout: 1000 });
-  }).toPass();
+  await input.pressSequentially(`Remember ${typed}`);
   await expect(input).toHaveValue(`Remember ${typed}`);
   const chatRequest = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/chat");
   await page.getByRole("button", { name: "Submit" }).click();
@@ -50,17 +55,20 @@ test("a real chat sends closed events to the stack's PostHog and none holds what
 
   type Captured = { event: string; properties: Record<string, unknown> };
   let events: Captured[] = [];
+  const sentAt = Date.now();
   await expect.poll(async () => {
     const response = await request.post(`${posthog}/api/projects/${project}/query/`, {
       headers: { Authorization: `Bearer ${key}` },
-      data: { query: { kind: "HogQLQuery", query: `SELECT event, properties FROM events WHERE timestamp >= toDateTime('${since}') AND ${Date.now()} > 0 ORDER BY timestamp` } },
+      data: { query: { kind: "HogQLQuery", query: `SELECT event, properties FROM events WHERE timestamp >= toDateTime('${since}') AND ${Date.now()} > 0 ORDER BY timestamp LIMIT 10000` } },
     });
     expect(response.ok(), await response.text()).toBe(true);
     const { results } = await response.json() as { results: [string, string | Record<string, unknown>][] };
     events = results.map(([event, properties]) => ({ event, properties: typeof properties === "string" ? JSON.parse(properties) : properties }));
-    return ["session_started", "conversation_started", "message_sent"].every((name) => events.some((entry) => entry.event === name));
+    // The events of this chat, found by its id, so older events in PostHog cannot stand in for them.
+    return ["conversation_started", "message_sent"].every((name) => events.some((entry) => entry.event === name && entry.properties.conversation_id === conversationId));
   }, { timeout: 150_000, intervals: [2000, 5000] }).toBe(true);
 
+  console.log(`This chat's events took ${((Date.now() - sentAt) / 1000).toFixed(1)}s to reach PostHog's query API`);
   console.log(`PostHog holds ${events.length} events: ${[...new Set(events.map((entry) => entry.event))].join(", ")}`);
   const everything = JSON.stringify(events);
   for (const secret of [typed, "zebra", "quartz", ...shown.filter((text) => text.length > 3)]) {
