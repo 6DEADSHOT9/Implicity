@@ -543,7 +543,7 @@ def stack_checks(stack: Stack, values: dict[str, str]) -> dict[str, tuple[str, s
     browser_env = {"ACCEPTANCE_WEB_URL": web}
     return {
         "2 chat through Hermes": check_chat(
-            stack.directory, web, lambda: hermes_state(stack)
+            stack.directory, web, lambda: hermes_state(stack), stack.sign_in_message()
         ),
         "3 gallery, 39 skeletons": browser(stack.directory, "gallery", browser_env),
         "4 events with no message content": check_events(stack, values, web),

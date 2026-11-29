@@ -695,3 +695,17 @@ def test_check_1_passes_at_the_repeat_run_that_changes_nothing():
     short = SetupStack([KEY, SIGN_IN])
     with pytest.raises(IndexError):
         acceptance.check_setup(short, lambda: None)
+
+
+def test_the_sign_in_the_runner_prints_is_the_pinned_command_for_this_stack(
+    tmp_path, monkeypatch
+):
+    stack = retained(tmp_path)
+    monkeypatch.setattr(acceptance, "hermes_state", lambda s: ("signed-out", ""))
+    monkeypatch.setattr(acceptance, "browser", lambda *a: ("PASS", ""))
+    monkeypatch.setattr(acceptance, "check_events", lambda *a: ("PASS", ""))
+    results = acceptance.stack_checks(stack, {"WEB_PORT": "1"})
+    status, detail = results["2 chat through Hermes"]
+    assert status == "NEEDS A PERSON"
+    assert stack.command("exec", "hermes", "hermes", "auth", "add") in detail
+    assert stack.resume_command() in detail
