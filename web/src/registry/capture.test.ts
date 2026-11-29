@@ -145,6 +145,14 @@ describe("validated capture", () => {
     expect(send.mock.calls[0][0].kinds).toEqual(["coding", customKind]);
     expect(capture({ ...summary, kinds: ["coding", customKind, "coding"] } as never)).toBe(true);
     expect(send.mock.calls[1][0].kinds).toEqual(["coding", customKind]);
+    // The list itself is required: a missing, null or non-array one is rejected, not thrown on.
+    send.mockClear();
+    for (const kinds of [undefined, null, "coding", { length: 1 }, ["coding", 5]]) {
+      expect(capture({ ...summary, kinds } as never)).toBe(false);
+    }
+    const { kinds: _omitted, ...withoutKinds } = summary;
+    expect(capture(withoutKinds as never)).toBe(false);
+    expect(send).not.toHaveBeenCalled();
     expect(capture({ name: "proposal_shown", proposal_id: proposalId, proposal_type: "look" })).toBe(true);
     expect(capture({ name: "proposal_shown", proposal_id: "prop_223e4567-e89b-42d3-a456-426614174000", proposal_type: "look" })).toBe(false);
     expect(capture({ name: "change_shown", decision_id: decisionId })).toBe(true);

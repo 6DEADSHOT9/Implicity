@@ -26,9 +26,14 @@ function locate(answer: Element, win: Window) {
   let clip: Box = { top: 0, bottom: win.innerHeight, left: 0, right: win.innerWidth };
   let root: Element | null = null;
   for (let parent = answer.parentElement; parent; parent = parent.parentElement) {
-    const { overflowX, overflowY } = win.getComputedStyle(parent);
+    const { overflowX, overflowY, display } = win.getComputedStyle(parent);
     if (!/(auto|scroll|hidden|clip|overlay)/.test(`${overflowX} ${overflowY}`)) continue;
-    clip = overlap(clip, parent.getBoundingClientRect());
+    if (/^(inline|contents)/.test(display)) continue;
+    // What clips is the padding box, inside the border and any scrollbar, not the border box.
+    const edge = parent.getBoundingClientRect();
+    const left = edge.left + parent.clientLeft;
+    const top = edge.top + parent.clientTop;
+    clip = overlap(clip, { left, top, right: left + parent.clientWidth, bottom: top + parent.clientHeight });
     if (!root && /(auto|scroll|overlay)/.test(overflowY)) root = parent;
   }
   const height = box.bottom - box.top;
@@ -68,6 +73,8 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
   /** Drops everything buffered for the session this watcher was in, once another one has taken over. */
   function sync() {
     if (holder.id === bound) return;
+    // The old session's end may still be waiting for its lock: settle what it held, against its end time, before it is dropped.
+    settle(bound, holder.endTime(bound) ?? now());
     bound = holder.id;
     distance = 0;
     position = over = rest = undefined;
@@ -95,7 +102,7 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
     accrue(at, () => { state.onScreen = onScreen; });
     commit((summary) => {
       summary.turn.reading.visible ??= 0;
-      summary.turn.reading.furthest = Math.max(summary.turn.reading.furthest, furthest);
+      if (pageVisible()) summary.turn.reading.furthest = Math.max(summary.turn.reading.furthest, furthest);
     });
   }
   function stopReading() {
@@ -147,15 +154,20 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
     const at = now();
     if (position) distance += Math.hypot(event.clientX - position.x, event.clientY - position.y);
     position = { x: event.clientX, y: event.clientY };
-    if (over?.element !== event.target) over = { element: event.target, since: at };
-    if (!rest || Math.hypot(event.clientX - rest.x, event.clientY - rest.y) > SIGNALS.pointer.rest_slop_pixels) rest = { x: event.clientX, y: event.clientY, since: at };
+    // A control and its children share one clock; moving to another control starts a new one.
+    const owner = owningControl(event.target);
+    if (over?.element !== owner) {
+      over = { element: owner, since: at };
+      rest = { x: event.clientX, y: event.clientY, since: at };
+    } else if (!rest || Math.hypot(event.clientX - rest.x, event.clientY - rest.y) > SIGNALS.pointer.rest_slop_pixels) rest = { x: event.clientX, y: event.clientY, since: at };
   };
+  const owningControl = (element: EventTarget | null) => (element instanceof Element ? element.closest(INTERACTIVE) : null) ?? element;
   /** The nearest control a press just missed: outside its box, within the slop, on an enabled, visible control that is small. */
   function nearMiss(event: PointerEvent) {
     const slop = SIGNALS.pointer.miss_slop_pixels;
     const { clientX: x, clientY: y } = event;
     for (const candidate of target.document.querySelectorAll(INTERACTIVE)) {
-      if ((candidate as HTMLButtonElement).disabled || candidate.closest('[aria-disabled="true"], [inert]') || (candidate.checkVisibility && !candidate.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) continue;
+      if (candidate.matches(":disabled") || candidate.closest('[aria-disabled="true"], [inert]') || (candidate.checkVisibility && !candidate.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) continue;
       const { left, right, top, bottom, width, height } = candidate.getBoundingClientRect();
       if ((!width && !height) || (width >= SIGNALS.pointer.small_target_pixels && height >= SIGNALS.pointer.small_target_pixels)) continue;
       const inside = x >= left && x <= right && y >= top && y <= bottom;
@@ -167,9 +179,9 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
     sync();
     const at = now();
     const interactive = event.target instanceof Element ? event.target.closest(INTERACTIVE) : null;
-    const hesitated = !!interactive && event.pointerType !== "touch" && over?.element === event.target && !!rest && at - rest.since >= SIGNALS.pointer.hesitation_seconds * 1000;
+    const hesitated = !!interactive && event.pointerType !== "touch" && over?.element === interactive && !!rest && at - rest.since >= SIGNALS.pointer.hesitation_seconds * 1000;
     const missed = !interactive && nearMiss(event);
-    over = { element: event.target, since: at };
+    over = { element: owningControl(event.target), since: at };
     rest = { x: event.clientX, y: event.clientY, since: at };
     if (hesitated || missed) commit((summary) => { summary.turn.pointer.hesitations += hesitated ? 1 : 0; summary.turn.pointer.misses += missed ? 1 : 0; });
     onAction();
@@ -198,14 +210,8 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
   const onLayout = () => { sync(); if (watched) measure(now()); };
   const onPageHide = () => { sync(); accrue(now()); commit(() => {}); };
 
-  const passive = { capture: true, passive: true } as const;
-  const listeners: [string, EventListener][] = [["keydown", onAction], ["input", onInput], ["pointermove", onPointerMove as EventListener], ["pointerdown", onPointerDown as EventListener], ["scroll", onScroll]];
-  for (const [name, listener] of listeners) target.addEventListener(name, listener, passive);
-  target.addEventListener("resize", onLayout);
-  target.addEventListener("pagehide", onPageHide);
-  target.document.addEventListener("visibilitychange", onLayout);
-  // A session ending (idle, or found idle by this page) takes what is still held: reading up to its end time and the pointer distance.
-  const stopSettling = holder.beforeEnd((id, at) => {
+  /** Writes the reading time up to `at` and the pointer distance still buffered into session `id`'s record, if it is the session being watched. */
+  function settle(id: string, at: number) {
     if (id !== bound) return;
     const since = watched?.since;
     if (watched) watched.since = undefined;
@@ -216,7 +222,16 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
       summary.turn.pointer.distance += travelled;
       if (since !== undefined) summary.turn.reading.visible = (summary.turn.reading.visible ?? 0) + Math.max(0, at - since);
     }, id);
-  });
+  }
+
+  const passive = { capture: true, passive: true } as const;
+  const listeners: [string, EventListener][] = [["keydown", onAction], ["input", onInput], ["pointermove", onPointerMove as EventListener], ["pointerdown", onPointerDown as EventListener], ["scroll", onScroll]];
+  for (const [name, listener] of listeners) target.addEventListener(name, listener, passive);
+  target.addEventListener("resize", onLayout);
+  target.addEventListener("pagehide", onPageHide);
+  target.document.addEventListener("visibilitychange", onLayout);
+  // A session ending (idle, or found idle by this page) takes what is still held, through its end time.
+  const stopSettling = holder.beforeEnd(settle);
   // A reload mid-turn: the unfinished turn is in the session's record, so the next action still ends it.
   holder.edit((summary) => { reading = isReading(summary); });
 

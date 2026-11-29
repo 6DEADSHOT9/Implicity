@@ -31,22 +31,47 @@ async function watchEvents(context: BrowserContext) {
 const named = (events: Sent[], name: string) => events.filter(({ event }) => event === name);
 const typing = ["backspace_rate", "burst_count", "composing_time", "key_gap_spread", "mean_key_gap", "pause_count"];
 const shared = ["contracts_version", "device_class", "distinct_id", "event_id", "input_type", "layout_version", "name", "registry_version", "session_id", "timestamp", "token"];
-/** Strings a summary may carry: ids, closed values and the time. Every other leaf is a number or null. */
-const strings = new Set(["name", "event_id", "timestamp", "session_id", "conversation_id", "device_class", "input_type", "local_hour_bucket", "day_type", "distinct_id", "token"]);
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const oneOf = (...values: string[]) => (value: unknown) => values.includes(value as string);
+const count = (value: unknown) => Number.isInteger(value) && (value as number) >= 0;
+const measure = (value: unknown) => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+const share = (value: unknown) => typeof value === "number" && value >= 0 && value <= 1;
+const kind = /^(casual|coding|writing|analysis|other|kind_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+/** The value each field of a summary may hold: closed values, ids, timestamps and typed measurements. Anything else, at any depth, fails. */
+const values: Record<string, (value: unknown) => boolean> = {
+  event_id: (value) => uuid.test(String(value)),
+  timestamp: (value) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(String(value)),
+  session_id: (value) => uuid.test(String(value)),
+  conversation_id: (value) => uuid.test(String(value)),
+  distinct_id: (value) => uuid.test(String(value)),
+  token: (value) => value === "phc_browser_test_key",
+  contracts_version: (value) => value === 1,
+  layout_version: (value) => Number.isInteger(value) && (value as number) >= 1,
+  registry_version: (value) => Number.isInteger(value) && (value as number) >= 1,
+  device_class: oneOf("desktop", "tablet"),
+  input_type: oneOf("mouse", "touch", "pen", "none"),
+  local_hour_bucket: oneOf("night", "morning", "afternoon", "evening"),
+  day_type: oneOf("weekday", "weekend"),
+  kinds: (value) => Array.isArray(value) && new Set(value).size === value.length && value.every((item) => kind.test(String(item))),
+  duration: measure, active_time: measure, turns: count,
+  "typing.composing_time": measure, "typing.mean_key_gap": measure, "typing.key_gap_spread": measure, "typing.backspace_rate": (value) => value === null || share(value),
+  "typing.burst_count": count, "typing.pause_count": count,
+  "reading.time_on_answer": measure, "reading.time_before_next_action": measure, "reading.furthest_point": share, "reading.scroll_backs": count,
+  "pointer.distance_travelled": count, "pointer.hesitations": count, "pointer.misses_on_small_targets": count,
+};
 
-/** What may cross the wire: exactly these keys, nested groups included, and no string where a number belongs. */
-function expectOnlyAllowed(properties: Record<string, unknown>, own: Record<string, string[]>, optional: string[] = []) {
+/** What may cross the wire: exactly these keys, nested groups included, and a valid value in each. */
+function expectOnlyAllowed(properties: Record<string, unknown>, name: string, own: Record<string, string[]>, optional: string[] = []) {
   const keys = (value: unknown) => Object.keys(value as object).sort();
   const top = Object.keys(own).concat(shared).filter((key) => !(optional.includes(key) && !(key in properties))).sort();
   expect(keys(properties)).toEqual(top);
   for (const [group, allowed] of Object.entries(own)) if (allowed.length) expect(keys(properties[group])).toEqual(allowed);
+  expect(properties.name).toBe(name);
   const leaves = (value: unknown, path: string): [string, unknown][] => value !== null && typeof value === "object" && !Array.isArray(value)
     ? Object.entries(value).flatMap(([key, inner]) => leaves(inner, path ? `${path}.${key}` : key))
     : [[path, value]];
   for (const [path, value] of leaves(properties, "")) {
-    if (path === "kinds") expect(Array.isArray(value) && value.every((kind) => /^(casual|coding|writing|analysis|other|kind_[0-9a-f-]{36})$/.test(String(kind)))).toBe(true);
-    else if (strings.has(path)) expect(typeof value).toBe("string");
-    else expect(["number", "object"], `${path} must be a number or null`).toContain(typeof value);
+    if (path !== "name") expect(values[path]?.(value), `${path}: ${JSON.stringify(value)}`).toBe(true);
   }
 }
 const turnKeys = (extra: string[] = []) => ({ typing, reading: ["furthest_point", "scroll_backs", "time_before_next_action", "time_on_answer"], pointer: ["distance_travelled", "hesitations", "misses_on_small_targets"], ...Object.fromEntries(extra.map((key) => [key, []])) });
@@ -99,13 +124,13 @@ test("real typing, reading and clicks become turn and session summaries with onl
   });
   expect((turn.properties.typing as { burst_count: number }).burst_count).toBeGreaterThan(0);
   expect((turn.properties.pointer as { distance_travelled: number }).distance_travelled).toBeGreaterThan(200);
-  expectOnlyAllowed(turn.properties, turnKeys(["conversation_id"]));
+  expectOnlyAllowed(turn.properties, "turn_summary", turnKeys(["conversation_id"]));
 
   await page.clock.fastForward("31:00");
   await expect.poll(() => named(events, "session_summary")).toHaveLength(1);
   const [session] = named(events, "session_summary");
   expect(session.properties).toMatchObject({ turns: 1, kinds: [], typing: { burst_count: (turn.properties.typing as { burst_count: number }).burst_count } });
-  expectOnlyAllowed(session.properties, sessionKeys);
+  expectOnlyAllowed(session.properties, "session_summary", sessionKeys);
   for (const privateText of ["Zebra", "quartz", prompt, answer]) expect(JSON.stringify(events)).not.toContain(privateText);
 });
 
@@ -151,8 +176,8 @@ test("reading a tall answer moves progress with the scroll while the share in vi
   expect(result.time_before_next_action).toBeGreaterThanOrEqual(14);
 });
 
-test("an answer clipped by an outer box is not on screen however its own container is scrolled", async ({ context, page }) => {
-  const reading = await read(page, context, "?clipped");
+for (const [name, query] of [["an outer box", "?clipped"], ["an outer box with a thick border", "?clipped&bordered"]]) test(`an answer clipped by ${name} is not on screen however its own container is scrolled`, async ({ context, page }) => {
+  const reading = await read(page, context, query);
   await reading.send();
   await reading.answer();
   await page.clock.runFor(4000);

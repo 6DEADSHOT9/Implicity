@@ -1,4 +1,4 @@
-import { SEEN_VISIBLE_RATIO, SIGNALS } from "./capture-rules";
+import { SIGNALS } from "./capture-rules";
 import type { CapturedEvent } from "./capture";
 
 /**
@@ -96,11 +96,6 @@ export function showAnswer(summary: Summary, at: number) {
 }
 
 export const isReading = (summary: Summary) => summary.turn.reading.answerAt !== undefined && summary.turn.reading.nextAt === undefined;
-
-/** Whether an entry from an IntersectionObserver counts as on screen: half visible, or covering half the screen. */
-export function onScreen(entry: Pick<IntersectionObserverEntry, "intersectionRatio" | "intersectionRect" | "rootBounds">) {
-  return entry.intersectionRatio >= SEEN_VISIBLE_RATIO || (!!entry.rootBounds && entry.rootBounds.height > 0 && entry.intersectionRect.height >= SEEN_VISIBLE_RATIO * entry.rootBounds.height);
-}
 
 /**
  * Ends the turn being tracked and returns its summary, or nothing when no message was sent in it.

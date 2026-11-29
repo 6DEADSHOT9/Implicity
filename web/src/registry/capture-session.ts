@@ -294,6 +294,8 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
     },
     /** Changes a session's summary numbers, the current session's unless told which. Does nothing when nothing is measured. */
     edit(change: (summary: Summary) => void, id?: string) { sync(); update(id ?? current, (record) => { const summary = measured(record); if (summary) change(summary); return record; }); },
+    /** When a session's end is built: the later of its last input and its last event, if its record is still there. */
+    endTime(id: string) { const record = read(id); return record && Math.max(record.lastActivity, record.lastEvent); },
     /** Registers a watcher to settle what it holds for a session just before that session's end is built. */
     beforeEnd(settle: (id: string, at: number) => void) { enders.add(settle); return () => { enders.delete(settle); }; },
     /** An event was accepted on the current session, stamped at `at` (the same reading as its timestamp). */

@@ -61,8 +61,9 @@ export function createValidatedCapture({ context: contextSource, registry, send,
   return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
     if (isExcludedEvent(fields.name)) return false;
     // A summary keeps its measurements when a Kind is not one this page knows (a late claim by another page): the Kind is left out.
-    if (fields.name === "session_summary") fields = { ...fields, kinds: [...new Set(fields.kinds.filter(known))] };
-    if (stamp?.scope?.kind && !known(stamp.scope.kind)) stamp = { ...stamp, scope: { ...stamp.scope, kind: undefined } };
+    // The list itself is required: only a well-formed one is filtered, and any other shape is left for validation to reject.
+    if (fields.name === "session_summary" && Array.isArray(fields.kinds) && fields.kinds.every((kind) => typeof kind === "string")) fields = { ...fields, kinds: [...new Set(fields.kinds.filter(known))] };
+    if (typeof stamp?.scope?.kind === "string" && !known(stamp.scope.kind)) stamp = { ...stamp, scope: { ...stamp.scope, kind: undefined } };
     const context = typeof contextSource === "function" ? contextSource() : contextSource;
     const sessionEvent = fields.name === "session_started" || fields.name === "session_ended" || fields.name === "session_summary";
     // An event stamped with its own scope (a turn summary) belongs to that conversation, not the page's current one.
@@ -183,14 +184,15 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
     };
   }, [holder, sink]);
   useEffect(() => {
-    if (!holder || !active) return;
+    // Not in a temporary chat, whether or not the provider stays active for it: nothing there is measured.
+    if (!holder || !active || temporary) return;
     // After the session's own listeners, so an input is counted on the session it starts or rotates to.
     const signals = watchSignals(holder, ({ fields, scope }, at) => {
       if (liveRef.current({ name: "turn_summary", ...fields }, undefined, { session_id: holder.id, timestamp: at, scope })) holder.recordEvent(at);
     });
     signalsRef.current = signals;
     return () => { signals.stop(); signalsRef.current = undefined; };
-  }, [holder, active, sink]);
+  }, [holder, active, temporary, sink]);
   const sessionId = useMemo(() => {
     if (!holder) return requireBrowserSession;
     return () => {

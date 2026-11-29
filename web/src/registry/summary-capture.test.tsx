@@ -262,6 +262,20 @@ describe("reading statistics", () => {
     expect(second.reading.scroll_backs).toBe(0);
   });
 
+  it("counts a qualifying upward run in each turn, so one turn's run never carries into the next", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    scrollTo(scroller(), 900);
+    press("Answer");
+    scrollTo(scroller(), 700);
+    press("Send");
+    press("Answer");
+    scrollTo(scroller(), 500);
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    expect(named(await sent(), "turn_summary").map(({ reading }) => reading.scroll_backs)).toEqual([1, 1]);
+  });
+
   it("does not count time while the page is hidden", async () => {
     mount();
     press("Send");
@@ -298,6 +312,42 @@ describe("reading statistics", () => {
     wait(5000);
     press("Send");
     expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 3 });
+  });
+
+  it("clips the answer by a clipping ancestor's client area, not its border box", async () => {
+    mount();
+    const outer = document.createElement("div");
+    const answer = document.createElement("div");
+    outer.style.overflowX = "hidden";
+    outer.style.overflowY = "hidden";
+    answer.dataset.slot = "answer-content";
+    outer.append(answer);
+    addStray(outer);
+    // A 300 px border all round makes the border box 700 tall, but only the 100 px inside it clips.
+    outer.getBoundingClientRect = () => box(0, 700);
+    for (const [name, value] of [["clientHeight", 100], ["clientWidth", 600], ["clientTop", 300], ["clientLeft", 0]] as const) Object.defineProperty(outer, name, { value, configurable: true });
+    place(answer, 300, 400);
+    press("Send");
+    press("Answer");
+    wait(3000);
+    press("Send");
+    // Only the 100 px inside the border shows: a quarter of the answer, less than half of it, so no time.
+    expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 0, furthest_point: 0.25 });
+  });
+
+  it("counts no progress or time for an answer that is in the viewport only while the page is hidden", async () => {
+    mount();
+    press("Send");
+    layout(900);
+    press("Answer");
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    layout(0);
+    wait(3000);
+    layout(900);
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    press("Send");
+    expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 0, furthest_point: 0 });
   });
 
   it("clips the answer by every scrolling ancestor, not only the nearest", async () => {
@@ -554,6 +604,39 @@ describe("a session that ends while the page still holds measurements", () => {
     expect(named(events, "session_summary").map((summary) => summary.session_id)).toEqual([old.session_id]);
   });
 
+  it("keeps the reading and distance of an ending session when the first input after idle rotates it while the end claim still waits for its Web Lock", async () => {
+    const queue: (() => void)[] = [];
+    const locks = { request: (_name: string, critical: () => void) => new Promise<void>((resolve) => { queue.push(() => { critical(); resolve(); }); }) };
+    Object.defineProperty(navigator, "locks", { value: locks, configurable: true });
+    try {
+      mount();
+      press("Send");
+      layout(0);
+      press("Answer");
+      pointer("pointermove", document.body, 0, 0);
+      pointer("pointermove", document.body, 30, 40);
+      wait(1500);
+      click();
+      pointer("pointermove", document.body, 30, 140);
+      wait(idle + 5000);
+      act(() => { window.dispatchEvent(new Event("pointerdown")); });
+      expect(queue.length).toBeGreaterThan(0);
+      press("Send");
+      press("Send");
+      await act(async () => { for (const grant of queue.splice(0)) grant(); await Promise.resolve(); await Promise.resolve(); });
+      const events = await sent();
+      // The new session's unanswered turn is sent at once; the old session's waits for its lock.
+      const [fresh, old] = named(events, "turn_summary");
+      expect(old).toMatchObject({ reading: { time_on_answer: 1.5, time_before_next_action: null }, pointer: { distance_travelled: 150 } });
+      expect(fresh.session_id).not.toBe(old.session_id);
+      expect(fresh).toMatchObject({ reading: { time_on_answer: null }, pointer: { distance_travelled: 0 } });
+      expect(named(events, "session_summary").map((summary) => summary.session_id)).toEqual([old.session_id]);
+      expect(named(events, "session_ended")).toHaveLength(1);
+    } finally {
+      Reflect.deleteProperty(navigator, "locks");
+    }
+  });
+
   it("does not carry a live tab's reading into the next session when the timer ended the first", async () => {
     mount();
     press("Send");
@@ -701,6 +784,30 @@ describe("pointer rules", () => {
     expect((await finish()).hesitations).toBe(0);
   });
 
+  it("restarts the rest when the pointer moves to an adjacent control, however short the move", async () => {
+    mount();
+    const other = document.createElement("button");
+    addStray(other);
+    pointer("pointermove", send(), 5, 5);
+    wait(1200);
+    pointer("pointermove", other, 8, 5);
+    wait(50);
+    pointer("pointerdown", other, 8, 5);
+    expect((await finish()).hesitations).toBe(0);
+  });
+
+  it("keeps one rest clock across the children of a control", async () => {
+    mount();
+    const label = document.createElement("span");
+    send().append(label);
+    pointer("pointermove", send(), 5, 5);
+    wait(600);
+    pointer("pointermove", label, 6, 5);
+    wait(600);
+    pointer("pointerdown", label, 6, 5);
+    expect((await finish()).hesitations).toBe(1);
+  });
+
   it("counts a hesitation when the pointer stayed within a few pixels of its resting place for a second", async () => {
     mount();
     pointer("pointermove", send(), 5, 5);
@@ -724,6 +831,24 @@ describe("pointer rules", () => {
     smallButton();
     pointer("pointerdown", document.body, 96, 105);
     expect((await finish()).misses_on_small_targets).toBe(1);
+  });
+
+  it.each([
+    ["a disabled fieldset", "fieldset"],
+    ["an ARIA-disabled ancestor", "div"],
+    ["an inert ancestor", "inert"],
+  ])("does not count a press just outside a control inside %s", async (_name, kind) => {
+    mount();
+    const holder = document.createElement(kind === "inert" ? "div" : kind);
+    if (kind === "fieldset") holder.setAttribute("disabled", "");
+    if (kind === "div") holder.setAttribute("aria-disabled", "true");
+    if (kind === "inert") holder.setAttribute("inert", "");
+    const small = document.createElement("button");
+    small.getBoundingClientRect = () => ({ left: 100, top: 100, right: 110, bottom: 110, width: 10, height: 10 }) as DOMRect;
+    holder.append(small);
+    addStray(holder);
+    pointer("pointerdown", document.body, 96, 105);
+    expect((await finish()).misses_on_small_targets).toBe(0);
   });
 
   it("does not count a press just outside a control that is only disabled", async () => {
@@ -759,28 +884,37 @@ describe("the session's typing", () => {
   });
 });
 
-describe("a temporary chat that needs a session id", () => {
-  const records = () => Object.keys(sessionStorage).filter((key) => key.startsWith(SESSION_RECORD_PREFIX)).map((key) => JSON.parse(sessionStorage.getItem(key)!));
+describe("a temporary chat", () => {
+  const stored = (store: Storage) => Object.keys(store).filter((key) => key.startsWith(SESSION_RECORD_PREFIX)).map((key) => JSON.parse(store.getItem(key)!));
   const view = (temporary: boolean) => <BrowserCaptureProvider registry={registry} sessionRequired temporary={temporary}><Probe /></BrowserCaptureProvider>;
 
-  it("writes no summary state and sends nothing, and the normal chat after it holds no temporary measurements", async () => {
+  // Holds whether a temporary chat leaves the normal session open (T23) or starts a session of its own:
+  // either way, nothing it does is measured, and only the normal messages are pooled.
+  it("sends nothing and measures nothing, and the normal chat before and after it is pooled alone", async () => {
     const chat = render(view(false));
-    insert();
+    insert(); insert(100);
     press("Send");
     const sentBefore = (await sent()).length;
     chat.rerender(view(true));
-    insert(100); insert(100);
+    insert(100); insert(100); insert(100);
     press("Send");
     press("Answer");
     act(() => { window.dispatchEvent(new Event("pointerdown")); });
-    expect(records().every((record) => !("summary" in record))).toBe(true);
+    pointer("pointermove", document.body, 0, 0);
+    pointer("pointermove", document.body, 30, 40);
+    expect(stored(sessionStorage).every((record) => !("summary" in record))).toBe(true);
     expect(sessionStorage.getItem(TAB_SESSION_KEY)).not.toBeNull();
     expect((await sent()).length).toBe(sentBefore);
     chat.rerender(view(false));
-    insert();
+    insert(); insert(100);
     press("Send");
+    const records = stored(localStorage).map(({ summary }) => summary).filter(Boolean);
+    expect(records.reduce((total, summary) => total + summary.turns, 0)).toBe(2);
+    expect(records.reduce((total, summary) => total + summary.typing.keys, 0)).toBe(4);
+    expect(records.every((summary) => summary.message.keys === 0 && summary.turn.pointer.distance === 0)).toBe(true);
     act(() => { vi.advanceTimersByTime(idle); });
-    // The temporary chat has a session of its own, never ended or summarized. Without Web Locks a page ends only its current session.
-    expect(named(await sent(), "session_summary").map(({ turns }) => turns)).toEqual([1]);
+    const summaries = named(await sent(), "session_summary");
+    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries.every(({ typing }) => typing.burst_count === 0 && typing.pause_count === 0)).toBe(true);
   });
 });
