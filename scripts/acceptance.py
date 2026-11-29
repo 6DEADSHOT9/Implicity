@@ -771,7 +771,7 @@ def setup_outcome(output: str) -> str | None:
     return found[-1] if found else None
 
 
-def check_setup(stack, bootstrap) -> tuple[str, str]:
+def check_setup(stack, bootstrap, after_run=lambda: None) -> tuple[str, str]:
     """Check 1 passes when a repeat `make setup` leaves every service healthy and changes nothing.
 
     Setup is the one command; its first run stops for the two things only a person can do.
@@ -783,6 +783,7 @@ def check_setup(stack, bootstrap) -> tuple[str, str]:
 
     def run(step: str, allowed: dict[str, int]):
         code, output = stack.make_setup()
+        after_run()
         outcome = setup_outcome(output)
         if outcome not in allowed or code != allowed[outcome]:
             return (
@@ -861,7 +862,9 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
             stream.writelines(f"{k}={v}\n" for k, v in entries.items())
 
     try:
-        results["1 one command brings it up"] = check_setup(stack, bootstrap)
+        results["1 one command brings it up"] = check_setup(
+            stack, bootstrap, after_run=stack.record_resources
+        )
         if results["1 one command brings it up"][0] == PASS:
             try:
                 routed = resolve_endpoints(stack, read_env(clone / ".env"))

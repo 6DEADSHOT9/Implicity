@@ -1316,3 +1316,12 @@ def test_the_clone_never_inherits_the_callers_python_environment(tmp_path):
         [sys.executable, "-c", program], env=clean, capture_output=True, text=True
     )
     assert ok.returncode == 0, ok.stderr
+
+
+def test_check_1_records_the_stacks_resources_after_every_setup_run():
+    # The first run creates volumes and networks; later runs may add more. The ownership
+    # record must hold them before anything asks whether the stack is this run's.
+    stack = SetupStack([KEY, SIGN_IN, SIGN_IN])
+    steps = []
+    acceptance.check_setup(stack, lambda: None, after_run=lambda: steps.append(1))
+    assert len(steps) == 3
