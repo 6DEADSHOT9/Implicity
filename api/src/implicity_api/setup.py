@@ -82,8 +82,9 @@ def _expand(value: str, lookup, depth: int = 0) -> str:
 
 
 def _env_lines(
-    path: Path, *, ignore_shell_tz=False
+    path: Path, *, ignore_shell_tz=False, environ=None
 ) -> tuple[list[str], dict[str, str]]:
+    environ = os.environ if environ is None else environ
     lines = path.read_text().splitlines() if path.exists() else []
     parsed = {}
     for line in lines:
@@ -95,8 +96,8 @@ def _env_lines(
     resolving = set()
 
     def lookup(key):
-        if key in os.environ and not (key == "TZ" and ignore_shell_tz):
-            return os.environ[key]
+        if key in environ and not (key == "TZ" and ignore_shell_tz):
+            return environ[key]
         if key in resolved:
             return resolved[key]
         if key not in parsed or key in resolving:
@@ -108,6 +109,12 @@ def _env_lines(
         return resolved[key]
 
     return lines, {key: lookup(key) or "" for key in parsed}
+
+
+def read_env(path: Path) -> dict[str, str]:
+    """A dotenv file's own values, read as setup reads them (export, quotes, comments,
+    colon assignments, interpolation) and not overridden by the caller's environment."""
+    return _env_lines(path, environ={})[1]
 
 
 def _write_env(path: Path, lines: list[str]) -> None:

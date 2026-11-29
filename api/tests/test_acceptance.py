@@ -473,7 +473,7 @@ def test_exit_code_and_env_parsing():
     assert acceptance.exit_code({"a": ok}) == 0
     assert acceptance.exit_code({"a": ok, "b": human}) == 3
     assert acceptance.exit_code({"a": fail, "b": human}) == 1
-    assert acceptance.parse_env("# n\nA=1\nB = two \nx\n") == {"A": "1", "B": "two"}
+    assert len(set(acceptance.free_ports(3))) == 3
     assert len(set(acceptance.free_ports(3))) == 3
 
 
@@ -860,3 +860,42 @@ def test_every_sign_in_command_setup_prints_names_the_stack_it_runs_in(monkeypat
     assert argv[argv.index("-f") + 1] == "/tmp/implicity review/compose.yaml"
     assert argv[argv.index("--env-file") + 1] == "/tmp/implicity review/.env"
     assert argv[-8:] == "exec hermes hermes auth add openai-codex --type oauth".split()
+
+
+DOTENV = """# comment
+export COMPOSE_PROJECT_NAME="implicity-acceptance-7"
+WEB_PORT=15373   # the app
+POSTHOG_PROJECT_ID: 7
+HERMES_PORT='18642'
+BASE=http://127.0.0.1
+URL=${BASE}:${WEB_PORT}
+"""
+
+
+def test_the_runner_reads_a_dotenv_as_setup_does_ignoring_the_callers_environment(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / ".env"
+    path.write_text(DOTENV)
+    monkeypatch.setenv("WEB_PORT", "1")  # exported by the caller: not the file's value
+    values = acceptance.read_env(path)
+    assert values["COMPOSE_PROJECT_NAME"] == "implicity-acceptance-7"
+    assert values["WEB_PORT"] == "15373"  # no quotes, no inline comment
+    assert values["POSTHOG_PROJECT_ID"] == "7"  # the colon form
+    assert values["HERMES_PORT"] == "18642"
+    assert values["URL"] == "http://127.0.0.1:15373"  # interpolation
+    assert acceptance.read_env(tmp_path / "missing") == {}
+
+
+def test_a_quoted_project_name_still_beats_an_exported_one(tmp_path):
+    (tmp_path / ".env").write_text(DOTENV)
+    exported = {"COMPOSE_PROJECT_NAME": "someone-else"}
+    assert acceptance.resolve_project(tmp_path, exported) == "implicity-acceptance-7"
+
+
+def test_setup_reads_the_same_forms_the_runner_does(tmp_path):
+    from implicity_api import setup
+
+    path = tmp_path / ".env"
+    path.write_text(DOTENV)
+    assert setup.read_env(path) == acceptance.read_env(path)

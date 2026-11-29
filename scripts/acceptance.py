@@ -45,13 +45,9 @@ RENDER_PROMPT = (
 TYPED = ["zebra-quartz-7741"]
 
 
-def parse_env(text: str) -> dict[str, str]:
-    values = {}
-    for line in text.splitlines():
-        key, separator, value = line.partition("=")
-        if separator and re.fullmatch(r"[A-Za-z_]\w*", key.strip()):
-            values[key.strip()] = value.strip()
-    return values
+def read_env(path: Path) -> dict[str, str]:
+    """A dotenv file as setup reads it, so a file setup accepts means the same here."""
+    return setup.read_env(path)
 
 
 def free_ports(count: int) -> list[int]:
@@ -73,7 +69,7 @@ def clean_environ(base: dict[str, str], directory: Path) -> dict[str, str]:
     this run to someone else's stack. Everything .env.example names, and every COMPOSE_*
     variable, is dropped; the run then sets its own.
     """
-    named = set(parse_env((directory / ".env.example").read_text())) | {"WEB_PORT"}
+    named = set(read_env(directory / ".env.example")) | {"WEB_PORT"}
     return {
         key: value
         for key, value in base.items()
@@ -203,7 +199,7 @@ class Stack:
 
     def registered_queries(self) -> dict:
         """The event store's saved queries, as setup registered them."""
-        values = parse_env((self.directory / ".env").read_text())
+        values = read_env(self.directory / ".env")
         return events.managed_queries(values, self.directory / "contracts" / "features")
 
     def snapshot(self) -> dict:
@@ -339,11 +335,7 @@ def resolve_project(directory: Path, environ) -> str:
     The directory's own .env records it for a retained clone, and beats anything exported,
     so a stray COMPOSE_PROJECT_NAME can never point this at another project.
     """
-    recorded = (
-        parse_env((directory / ".env").read_text())
-        if (directory / ".env").exists()
-        else {}
-    )
+    recorded = read_env(directory / ".env")
     return (
         recorded.get("COMPOSE_PROJECT_NAME")
         or environ.get("COMPOSE_PROJECT_NAME")
@@ -713,7 +705,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
     try:
         results["1 one command brings it up"] = check_setup(stack, bootstrap)
         if results["1 one command brings it up"][0] == PASS:
-            results.update(stack_checks(stack, parse_env((clone / ".env").read_text())))
+            results.update(stack_checks(stack, read_env(clone / ".env")))
         return results
     finally:
         print(
@@ -745,7 +737,7 @@ def main() -> int:
         print(text)
         return code
     if arguments.mode == "stack":
-        values = parse_env((ROOT / ".env").read_text())
+        values = read_env(ROOT / ".env")
         stack = Stack(ROOT, resolve_project(ROOT, os.environ))
         ok, why = stack.owned()
         if not ok:
