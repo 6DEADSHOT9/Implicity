@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -899,3 +900,33 @@ def test_setup_reads_the_same_forms_the_runner_does(tmp_path):
     path = tmp_path / ".env"
     path.write_text(DOTENV)
     assert setup.read_env(path) == acceptance.read_env(path)
+
+
+def test_setup_under_the_runners_environment_prints_a_pinned_sign_in(
+    tmp_path,
+):
+    # The runner gives setup the Stack's environment; a caller's own selection must not win.
+    stack = retained(tmp_path)
+    ambient = {
+        "COMPOSE_PROJECT_NAME": "someone-else",
+        "COMPOSE_FILE": "/other/compose.yaml",
+        "PATH": os.environ["PATH"],
+    }
+    env = {**ambient, **stack.env, "PYTHONPATH": str(SCRIPT.parents[1] / "api/src")}
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from implicity_api import setup;"
+            "print(setup.hermes_sign_in_command('openai-codex'))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    argv = shlex.split(out)
+    assert argv[argv.index("-p") + 1] == stack.project
+    assert argv[argv.index("-f") + 1] == str(stack.directory / "compose.yaml")
+    assert argv[argv.index("--env-file") + 1] == str(stack.directory / ".env")
+    assert "someone-else" not in out and "/other/" not in out

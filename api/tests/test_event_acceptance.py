@@ -44,8 +44,8 @@ def flow(*, reply=False):
     return events
 
 
-REGISTRY = Path(__file__).resolve().parents[2] / "contracts/generated/components"
-VOCABULARY = acceptance.load_vocabulary(REGISTRY / "registry.json")
+REPOSITORY = Path(__file__).resolve().parents[2]
+VOCABULARY = acceptance.load_vocabulary(REPOSITORY)
 TOKEN = "phc_test"  # the fixture's project token; real ones are never committed
 
 
@@ -320,3 +320,25 @@ def test_a_component_or_slot_the_registry_does_not_declare_fails():
     good = copy.deepcopy(SAMPLE["component_seen"])
     good |= {"component": "AppShell", "slot": "main"}
     assert check(flow() + [{"event": "component_seen", "properties": good}]) == []
+
+
+def test_a_default_state_or_command_the_component_does_not_declare_fails():
+    shown = copy.deepcopy(SAMPLE["component_shown"])
+    assert check(flow() + [{"event": "component_shown", "properties": shown}]) == []
+    for state in ("bogus", "zebra-quartz-7741"):
+        bad = copy.deepcopy(shown) | {"default_state": state}
+        found = check(flow() + [{"event": "component_shown", "properties": bad}])
+        assert any("default_state" in line and "declare" in line for line in found)
+    # Commands: ShortcutChips declares copy_answer; nothing declares launch_missiles.
+    sent = copy.deepcopy(SAMPLE["message_sent"]) | {"command": "copy_answer"}
+    sent |= {"component": "ShortcutChips"}
+    assert check(flow() + [{"event": "message_sent", "properties": sent}]) == []
+    sent["command"] = "launch_missiles"
+    found = check(flow() + [{"event": "message_sent", "properties": sent}])
+    assert any("command" in line and "declare" in line for line in found)
+
+
+def test_the_vocabulary_comes_from_the_registry_not_a_list_in_the_check():
+    assert "AppShell" in VOCABULARY and "main" in VOCABULARY["AppShell"]["slots"]
+    assert "copy_answer" in VOCABULARY["ShortcutChips"]["commands"]
+    assert VOCABULARY["Nudge"]["default_states"] == ["prompt"]

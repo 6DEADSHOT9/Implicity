@@ -190,10 +190,29 @@ def expected_events(completed_reply: bool) -> list[str]:
     return names + ["answer_shown", "turn_summary"] * completed_reply
 
 
-def load_vocabulary(registry: Path) -> dict[str, list[str]]:
-    """The component and slot ids the registry declares (the schema checks form)."""
+def _declared(meta: str, name: str) -> list[str]:
+    found = re.search(rf'"?{name}"?\s*:\s*\[(.*?)\]', meta, re.S)
+    return re.findall(r'"([^"]*)"', found[1]) if found else []
+
+
+def load_vocabulary(directory: Path) -> dict[str, dict[str, list[str]]]:
+    """What the registry declares per component: slots, default states and Commands.
+
+    The schema checks only the form of these ids; the contract leaves the vocabulary to
+    the registry. Slots come from the generated registry file, the rest from each
+    entry's own meta, so nothing is copied by hand.
+    """
+    registry = directory / "contracts/generated/components/registry.json"
     catalogue = json.loads(registry.read_text())["catalogue"]
-    return {entry["name"]: list(entry["slots"]) for entry in catalogue}
+    vocabulary = {}
+    for entry in catalogue:
+        meta = (directory / "web/src/registry" / entry["name"] / "meta.ts").read_text()
+        vocabulary[entry["name"]] = {
+            "slots": list(entry["slots"]),
+            "default_states": _declared(meta, "defaultStates"),
+            "commands": _declared(meta, "commands"),
+        }
+    return vocabulary
 
 
 def expectations(values: dict[str, str], directory: Path) -> dict:
@@ -201,9 +220,7 @@ def expectations(values: dict[str, str], directory: Path) -> dict:
     the component and slot ids the registry declares."""
     return {
         "token": values.get("VITE_POSTHOG_API_KEY", ""),
-        "vocabulary": load_vocabulary(
-            directory / "contracts/generated/components/registry.json"
-        ),
+        "vocabulary": load_vocabulary(directory),
     }
 
 
@@ -214,7 +231,7 @@ def problems(
     completed_reply: bool,
     typed: list[str],
     token: str,
-    vocabulary: dict[str, list[str]],
+    vocabulary: dict[str, dict[str, list[str]]],
 ) -> list[str]:
     """What is wrong with the stored events; an empty list means they pass.
 
@@ -233,15 +250,27 @@ def problems(
         if not isinstance(who, str) or not DISTINCT_ID.fullmatch(who):
             found.append(f"{event}: distinct_id is not an SDK-generated id")
         component = sent.get("component")
-        if component is not None and component not in vocabulary:
+        declared = vocabulary.get(component)
+        if component is not None and declared is None:
             found.append(f"{event}: component {component!r} is not declared")
-        elif component is not None and sent.get("slot") not in (
-            None,
-            *vocabulary[component],
-        ):
-            found.append(
-                f"{event}: slot {sent['slot']!r} is not declared by {component}"
+        elif declared is not None:
+            for field, key in (("slot", "slots"), ("default_state", "default_states")):
+                if sent.get(field) not in (None, *declared[key]):
+                    found.append(
+                        f"{event}: {field} {sent[field]!r} is not declared "
+                        f"by {component}"
+                    )
+        if "command" in sent:
+            allowed = (
+                declared["commands"]
+                if declared
+                else [c for v in vocabulary.values() for c in v["commands"]]
             )
+            # ShortcutChips may carry any declared built-in Command (docs/contracts.md).
+            if component == "ShortcutChips":
+                allowed = [c for v in vocabulary.values() for c in v["commands"]]
+            if sent["command"] not in allowed:
+                found.append(f"{event}: command {sent['command']!r} is not declared")
         body = {
             key: value
             for key, value in sent.items()
@@ -283,7 +312,7 @@ def wait_for_events(
     completed_reply: bool,
     typed: list[str],
     token: str,
-    vocabulary: dict[str, list[str]],
+    vocabulary: dict[str, dict[str, list[str]]],
     timeout: float = 150,
     pause: float = 3,
 ) -> tuple[list[dict], list[str]]:
