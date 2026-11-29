@@ -1,6 +1,5 @@
 import json
 import os
-import platform
 import re
 import secrets
 import subprocess
@@ -9,6 +8,8 @@ import tempfile
 from pathlib import Path
 from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
+from implicity_api.machine import TOO_SMALL, memory_sufficient, total_memory
+from implicity_api.machine import memory_check as check_memory
 from implicity_api.modules import event_source
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -16,19 +17,6 @@ SECRET_BYTES = {
     "HERMES_API_KEY": 32,
     **event_source.EVENT_STORE_SECRET_BYTES,
 }
-
-
-def memory_sufficient(total_bytes: int) -> bool:
-    return total_bytes >= 16 * 1024**3
-
-
-def total_memory() -> int:
-    if platform.system() == "Darwin":
-        return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemTotal:"):
-            return int(line.split()[1]) * 1024
-    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
 
 
 def _assignment(line: str):
@@ -346,10 +334,7 @@ def _refresh_capture() -> None:
 
 def _setup() -> int:
     if not memory_sufficient(total_memory()):
-        print(
-            "Setup requires at least 16 GB of RAM; this machine has less.",
-            file=sys.stderr,
-        )
+        print(TOO_SMALL, file=sys.stderr)
         return 1
     env_path = ROOT / ".env"
     env_existed = env_path.exists()
@@ -430,14 +415,7 @@ def _setup() -> int:
 
 
 def memory_check() -> int:
-    if not memory_sufficient(total_memory()):
-        print(
-            "Setup requires at least 16 GB of RAM; this machine has less.",
-            file=sys.stderr,
-        )
-        return 1
-    print("Memory: OK (at least 16 GB)")
-    return 0
+    return check_memory(total_memory())
 
 
 def main() -> int:

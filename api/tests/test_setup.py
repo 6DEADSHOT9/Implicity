@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import threading
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -750,3 +751,29 @@ def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path, monkeypa
     assert values["IMPLICITY_PROXY_SECRET"] != first
     assert "IMPLICITY_HOST_GATE_SECRET" not in values
     assert setup.ensure_env(env, example)["IMPLICITY_PASSCODE"] == first
+
+
+def test_memory_preflight_runs_before_the_workspace_is_installed():
+    # A fresh clone has installed nothing, so the check must import no package.
+    root = Path(__file__).resolve().parents[2]
+    program = (
+        "import runpy, sys;"
+        "sys.modules['implicity_contracts'] = None;"
+        "sys.modules['implicity_engine'] = None;"
+        "sys.modules['sqlalchemy'] = None;"
+        "sys.argv = ['setup.py', '--check-memory'];"
+        "runpy.run_path('scripts/setup.py', run_name='__main__')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        env={
+            "PYTHONPATH": str(root / "api" / "src"),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+    )
+    assert "Error" not in result.stderr
+    assert result.returncode == 0
+    assert "Memory: OK" in result.stdout
