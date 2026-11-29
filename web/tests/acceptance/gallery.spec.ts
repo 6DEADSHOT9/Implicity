@@ -64,7 +64,12 @@ async function problems(page: Page, expected: Map<string, string[]>, look: (type
             if (!root?.childElementCount || root.getBoundingClientRect().height < 1) why.push("no content");
             // The skeleton's own elements, not the notification host or anything else in the frame.
             const own = [...(root?.querySelector("[data-skeleton-root]")?.children ?? [])] as HTMLElement[];
-            if (own.length ? !own.some((child) => child.checkVisibility(shown)) : !wanted.inNotificationHost.includes(key)) why.push("skeleton is hidden or rendered nothing");
+            if (wanted.inNotificationHost.includes(key)) {
+              // The toast is drawn through the notification host: it must be there, with its content, and visible.
+              const toast = root?.querySelector("[data-sonner-toast] [data-slot='alert'][role='status']") as HTMLElement | null;
+              if (!toast || !toast.textContent?.trim()) why.push("toast is missing");
+              else if (!toast.checkVisibility(shown)) why.push("toast is hidden");
+            } else if (!own.some((child) => child.checkVisibility(shown))) why.push("skeleton is hidden or rendered nothing");
           }
           const style = html ? getComputedStyle(html) : undefined;
           const wrong = Object.entries(wanted.tokens).filter(([name, value]) => style?.getPropertyValue(`--${name}`).trim() !== value).map(([name]) => name);
