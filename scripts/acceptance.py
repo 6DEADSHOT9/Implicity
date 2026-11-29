@@ -46,8 +46,12 @@ TYPED = ["zebra-quartz-7741"]
 
 
 def read_env(path: Path) -> dict[str, str]:
-    """A dotenv file as setup reads it, so a file setup accepts means the same here."""
-    return setup.read_env(path)
+    """A dotenv file as setup reads it, filled from the shell as Compose fills it.
+
+    `${SOME_VAR}` in the file comes from the caller's shell, as it does for Compose. A value
+    the run itself pins (COMPOSE_*, anything .env.example names) never overrides the file.
+    """
+    return setup.read_env(path, environ=clean_environ(dict(os.environ), path.parent))
 
 
 def free_ports(count: int) -> list[int]:
@@ -69,7 +73,8 @@ def clean_environ(base: dict[str, str], directory: Path) -> dict[str, str]:
     this run to someone else's stack. Everything .env.example names, and every COMPOSE_*
     variable, is dropped; the run then sets its own.
     """
-    named = set(read_env(directory / ".env.example")) | {"WEB_PORT"}
+    example = directory / ".env.example"
+    named = (set(setup.read_env(example)) if example.exists() else set()) | {"WEB_PORT"}
     return {
         key: value
         for key, value in base.items()

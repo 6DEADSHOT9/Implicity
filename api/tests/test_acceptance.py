@@ -930,3 +930,52 @@ def test_setup_under_the_runners_environment_prints_a_pinned_sign_in(
     assert argv[argv.index("-f") + 1] == str(stack.directory / "compose.yaml")
     assert argv[argv.index("--env-file") + 1] == str(stack.directory / ".env")
     assert "someone-else" not in out and "/other/" not in out
+
+
+def test_a_shell_variable_a_dotenv_interpolates_still_resolves(tmp_path, monkeypatch):
+    # Compose fills `${SOME_SHELL_VAR}` in .env from the shell; so must the runner. It
+    # still ignores an exported WEB_PORT or COMPOSE_PROJECT_NAME.
+    (tmp_path / ".env.example").write_text("WEB_PORT=\n")
+    (tmp_path / ".env").write_text(
+        "COMPOSE_PROJECT_NAME=implicity-acceptance-2\nWEB_PORT=${SOME_SHELL_VAR}\n"
+    )
+    monkeypatch.setenv("SOME_SHELL_VAR", "15373")
+    monkeypatch.setenv("WEB_PORT", "1")
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", "someone-else")
+    values = acceptance.read_env(tmp_path / ".env")
+    assert values["WEB_PORT"] == "15373"
+    assert acceptance.resolve_project(tmp_path, os.environ) == "implicity-acceptance-2"
+
+
+PORT_FIXTURE = """
+name: fixture
+services:
+  sleeper:
+    image: postgres:15.12-alpine
+    command: ["sleep", "300"]
+    ports: ["127.0.0.1:${WEB_PORT}:80"]
+"""
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_the_port_acceptance_resolves_is_the_port_docker_published(
+    tmp_path, monkeypatch
+):
+    project = f"acc-test-port-{uuid.uuid4().hex[:6]}"
+    (tmp_path / "compose.yaml").write_text(PORT_FIXTURE)
+    (tmp_path / ".env.example").write_text("WEB_PORT=\n")
+    (tmp_path / ".env").write_text(
+        f"COMPOSE_PROJECT_NAME={project}\nWEB_PORT=${{SOME_SHELL_VAR}}\n"
+    )
+    chosen = str(acceptance.free_ports(1)[0])
+    monkeypatch.setenv("SOME_SHELL_VAR", chosen)
+    stack = acceptance.Stack(tmp_path, project)
+    try:
+        stack.compose("up", "-d", "--no-build", "--pull", "never")
+        published = stack.compose(
+            "port", "sleeper", "80", capture_output=True
+        ).stdout.strip()
+        values = acceptance.read_env(tmp_path / ".env")
+        assert published.rsplit(":", 1)[1] == values["WEB_PORT"] == chosen
+    finally:
+        stack.compose("down", "--volumes", "--remove-orphans", check=False)

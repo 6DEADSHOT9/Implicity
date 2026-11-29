@@ -111,10 +111,14 @@ def _env_lines(
     return lines, {key: lookup(key) or "" for key in parsed}
 
 
-def read_env(path: Path) -> dict[str, str]:
+def read_env(path: Path, environ=None) -> dict[str, str]:
     """A dotenv file's own values, read as setup reads them (export, quotes, comments,
-    colon assignments, interpolation) and not overridden by the caller's environment."""
-    return _env_lines(path, environ={})[1]
+    colon assignments, interpolation).
+
+    `environ` is what `${VAR}` may be filled from, and what may override a file value.
+    By default nothing is, so the file alone decides.
+    """
+    return _env_lines(path, environ={} if environ is None else environ)[1]
 
 
 def _write_env(path: Path, lines: list[str]) -> None:
