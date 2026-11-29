@@ -20,7 +20,7 @@ export type SessionStore = {
 export type SessionLock = (name: string, critical: () => void) => Promise<void> | void;
 
 /** A session's start fields and activity. Written only by the tab or frames that own the session. */
-type SessionRecord = SessionDisplay & { id: string; localHourBucket: LocalHourBucket; dayType?: "weekday" | "weekend"; lastActivity: number; lastEvent: number; /** The numbers behind this session's turn and session summaries. Absent on a record from before they existed. */ summary?: Summary };
+type SessionRecord = SessionDisplay & { id: string; localHourBucket: LocalHourBucket; dayType?: "weekday" | "weekend"; lastActivity: number; lastEvent: number; /** The numbers behind this session's turn and session summaries. Absent when capture was off, and on a record from before they existed. */ summary?: Summary; /** A session that began before summaries existed: measured from its first use on, and sends no summary at its end (an open owner question). */ legacy?: boolean };
 type TabRecord = { id: string; released: boolean; started: boolean };
 
 /** This tab's current session id, in sessionStorage: it survives a reload and goes away with the tab. */
@@ -142,7 +142,7 @@ export function readDisplay(): SessionDisplay {
  *   record released at `pagehide`, so a reload can tell itself from a copy.
  * - Frames in a tab (the gallery's previews) share the top page's tab record.
  */
-export function createSessionHolder({ tab, shared, emit, now = () => Date.now(), display = readDisplay, idleMilliseconds = actions.session_idle_milliseconds, top = true, lock = browserLock(), newId = () => crypto.randomUUID(), page = thisPage }: {
+export function createSessionHolder({ tab, shared, emit, now = () => Date.now(), display = readDisplay, idleMilliseconds = actions.session_idle_milliseconds, top = true, lock = browserLock(), newId = () => crypto.randomUUID(), page = thisPage, measure = true }: {
   tab: SessionStore;
   shared: SessionStore;
   /** Dispatches a validated event only if its optional claim succeeds. */
@@ -155,8 +155,12 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   newId?: () => string;
   /** Which id this page has already claimed. Tests pass their own to stand for separate pages. */
   page?: { claimed?: string };
+  /** False for a temporary chat that needs a session id: nothing is measured, so no summary state is written. */
+  measure?: boolean;
 }) {
   const listeners = new Set<() => void>();
+  /** Watchers that settle what they still hold for a session before its end is built. */
+  const enders = new Set<(id: string, at: number) => void>();
   /** Ids whose end claim is waiting for its lock: not rescheduled or re-requested until it settles. */
   const pending = new Set<string>();
   const retryAt = new Map<string, number>();
@@ -172,6 +176,15 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
   function isEnded(id: string) { return shared.getItem(SESSION_ENDED_PREFIX + id) !== null; }
   function recordIds() { return shared.keys().filter((key) => key.startsWith(SESSION_RECORD_PREFIX)).map((key) => key.slice(SESSION_RECORD_PREFIX.length)); }
   function update(id: string, change: (record: SessionRecord) => SessionRecord) { const record = read(id); if (record) write(change(record)); }
+  /** The record's summary numbers, started on first use for an active record from before they existed. */
+  function measured(record: SessionRecord) {
+    if (!measure) return undefined;
+    if (!record.summary) {
+      record.summary = emptySummary(now());
+      record.legacy = true;
+    }
+    return record.summary;
+  }
   function notify() { for (const listener of listeners) listener(); }
   function isIdle(record: SessionRecord, at = now()) { return at - record.lastActivity >= idleMilliseconds; }
   function canClaim(id: string) { return !pending.has(id) && (lock !== null || id === current || retryAt.has(id)); }
@@ -205,12 +218,14 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
         return;
       }
       const stamp = { session_id: id, timestamp: Math.max(record.lastActivity, record.lastEvent) };
+      for (const settle of enders) settle(id, stamp.timestamp);
       const requirePersistence = !shared.isMemoryOnly?.(SESSION_RECORD_PREFIX + id);
       const claim = () => shared.setItem(SESSION_ENDED_PREFIX + id, JSON.stringify({ at: stamp.timestamp }), requirePersistence);
       retry = !emit({ name: "session_ended", mode: record.mode, text_scale: record.textScale, local_hour_bucket: record.localHourBucket }, stamp, claim);
       // The end was claimed, so its summaries go out exactly once: the unfinished turn, then the session's own.
-      if (!retry && record.summary) {
-        for (const { event, scope } of endSummaries(record.summary, stamp.timestamp, { local_hour_bucket: record.localHourBucket, day_type: record.dayType ?? "weekday" })) emit(event, { ...stamp, scope: scope ?? {} });
+      const settled = read(id);
+      if (!retry && settled?.summary && !settled.legacy) {
+        for (const { event, scope } of endSummaries(settled.summary, stamp.timestamp, { local_hour_bucket: record.localHourBucket, day_type: settled.dayType ?? "weekday" })) emit(event, { ...stamp, scope: scope ?? {} });
       }
     };
     const updateRetry = () => {
@@ -263,7 +278,7 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
       // lock, and no event may be stamped with its id meanwhile. The claim sends that end later.
       if (record || readTab()?.started) current = newId();
       const at = now();
-      const started: SessionRecord = { id: current, localHourBucket: localHourBucket(new Date(at)), dayType: dayType(new Date(at)), ...display(), lastActivity: at, lastEvent: at, summary: emptySummary(at) };
+      const started: SessionRecord = { id: current, localHourBucket: localHourBucket(new Date(at)), dayType: dayType(new Date(at)), ...display(), lastActivity: at, lastEvent: at, ...(measure ? { summary: emptySummary(at) } : {}) };
       write(started);
       writeTab({ id: current, released: false, started: true });
       page.claimed = current;
@@ -274,11 +289,13 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
     activity() {
       holder.ensureActive();
       const at = now();
-      update(current, (record) => { if (record.summary) recordInput(record.summary, at); return { ...record, lastActivity: at }; });
+      update(current, (record) => { const summary = measured(record); if (summary) recordInput(summary, at); return { ...record, lastActivity: at }; });
       notify();
     },
-    /** Changes the current session's summary numbers. Does nothing for a record from before they existed. */
-    edit(change: (summary: Summary) => void) { sync(); update(current, (record) => { if (record.summary) change(record.summary); return record; }); },
+    /** Changes a session's summary numbers, the current session's unless told which. Does nothing when nothing is measured. */
+    edit(change: (summary: Summary) => void, id?: string) { sync(); update(id ?? current, (record) => { const summary = measured(record); if (summary) change(summary); return record; }); },
+    /** Registers a watcher to settle what it holds for a session just before that session's end is built. */
+    beforeEnd(settle: (id: string, at: number) => void) { enders.add(settle); return () => { enders.delete(settle); }; },
     /** An event was accepted on the current session, stamped at `at` (the same reading as its timestamp). */
     recordEvent(at: number) { update(current, (record) => ({ ...record, lastEvent: Math.max(record.lastEvent, at) })); },
     /** At `pagehide`: lets a reload of this tab keep its id. A storage write only; nothing is sent. */

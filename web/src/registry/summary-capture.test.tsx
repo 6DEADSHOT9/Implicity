@@ -4,13 +4,14 @@ import posthog from "posthog-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import actions from "../../../contracts/actions.json" with { type: "json" };
 import { BrowserCaptureProvider, useCapture, type CaptureRegistry } from "./capture";
+import { SESSION_RECORD_PREFIX, TAB_SESSION_KEY } from "./capture-session";
 
 vi.mock("posthog-js", () => ({ default: { init: vi.fn(), capture: vi.fn() } }));
 
 const registry: CaptureRegistry = { version: 7, entries: new Map() };
 const idle = actions.session_idle_milliseconds;
 /** An event as the SDK received it. The statistics are only read on the summaries that carry them. */
-type Sent = { name: string; session_id: string; timestamp: string; turns: number; kinds: string[]; typing: Record<string, number | null>; reading: Record<string, number | null>; pointer: Record<string, number> };
+type Sent = { name: string; session_id: string; input_type: string; timestamp: string; turns: number; kinds: string[]; typing: Record<string, number | null>; reading: Record<string, number | null>; pointer: Record<string, number> };
 
 function Probe() {
   const { emit } = useCapture<"message_sent" | "answer_shown">();
@@ -18,7 +19,7 @@ function Probe() {
     <textarea data-signal="typing" aria-label="Message" />
     <button onClick={() => emit("message_sent", { length_bucket: "short", attachment_count: 0 })}>Send</button>
     <button onClick={() => emit("answer_shown", { length_bucket: "short", has_code: false, has_table: false, has_reasoning: false })}>Answer</button>
-    <div data-slot="answer-content" style={{ height: 400 }}>An answer</div>
+    <div data-testid="scroller" style={{ overflowY: "auto" }}><div data-slot="answer-content">An answer</div></div>
   </>;
 }
 
@@ -58,12 +59,23 @@ function pointer(type: string, target: Element, x = 0, y = 0, pointerType = "mou
   act(() => { target.dispatchEvent(event); });
 }
 
-type Entry = Partial<IntersectionObserverEntry>;
-const observers: { callback: IntersectionObserverCallback; targets: Element[] }[] = [];
-function intersect(target: Element, entry: { ratio: number; visibleBottom: number; top?: number; height?: number }) {
-  const { ratio, visibleBottom, top = 0, height = 400 } = entry;
-  const detail = { target, intersectionRatio: ratio, isIntersecting: ratio > 0, boundingClientRect: { top, height, bottom: top + height }, intersectionRect: { top, bottom: visibleBottom, height: visibleBottom - top }, rootBounds: { height: 800 } } as unknown as Entry;
-  act(() => { for (const observer of observers) if (observer.targets.includes(target)) observer.callback([detail as IntersectionObserverEntry], {} as IntersectionObserver); });
+/** Elements a test adds to the page outside React, removed after it even if it fails. */
+const strays: Element[] = [];
+const addStray = (element: Element) => { strays.push(element); document.body.append(element); };
+const answerElement = () => document.querySelector('[data-slot="answer-content"]')!;
+const box = (top: number, height: number, width = 600) => ({ top, bottom: top + height, left: 0, right: width, width, height, x: 0, y: top }) as DOMRect;
+/** Puts an element at a place on the page; jsdom has no layout. */
+function place(element: Element, top: number, height: number) {
+  element.getBoundingClientRect = () => box(top, height);
+  Object.defineProperty(element, "clientHeight", { value: height, configurable: true });
+  Object.defineProperty(element, "clientWidth", { value: 600, configurable: true });
+}
+const scroller = () => screen.getByTestId("scroller");
+/** The scroll container is 700 tall from the top of the page; the answer sits at `top` inside it. Layout changes are noticed on resize. */
+function layout(top: number, height = 400) {
+  place(scroller(), 0, 700);
+  place(answerElement(), top, height);
+  act(() => { window.dispatchEvent(new Event("resize")); });
 }
 function scrollTo(target: Element, top: number) {
   Object.defineProperty(target, "scrollTop", { value: top, configurable: true });
@@ -79,22 +91,14 @@ beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
   reads.length = 0;
-  observers.length = 0;
-  vi.stubGlobal("IntersectionObserver", class {
-    callback: IntersectionObserverCallback;
-    targets: Element[] = [];
-    constructor(callback: IntersectionObserverCallback) { this.callback = callback; observers.push(this); }
-    observe(target: Element) { this.targets.push(target); }
-    unobserve() {}
-    disconnect() { this.targets = []; }
-    takeRecords() { return []; }
-  });
 });
 
 afterEach(() => {
+  for (const element of strays.splice(0)) element.remove();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
 });
 
 describe("what never leaves the page", () => {
@@ -103,13 +107,12 @@ describe("what never leaves the page", () => {
     // Outside React's root, so nothing but our own listeners can read this field's value.
     const typing = document.createElement("textarea");
     typing.dataset.signal = "typing";
-    document.body.append(typing);
+    addStray(typing);
     const canary = "hunter2-canary";
     let valueReads = 0;
     Object.defineProperty(typing, "value", { get() { valueReads += 1; return canary; }, set() {} });
     for (let index = 0; index < 5; index += 1) keystroke("insertText", index === 3 ? 3000 : 100, typing);
     keystroke("deleteContentBackward", 100, typing);
-    typing.remove();
     press("Send");
     press("Answer");
     act(() => { window.dispatchEvent(new Event("pointerdown")); });
@@ -159,7 +162,8 @@ describe("typing statistics", () => {
     act(() => { window.dispatchEvent(new Event("pointerdown")); });
     const [summary] = named(await sent(), "turn_summary");
     expect(summary.typing).toEqual({ composing_time: null, mean_key_gap: null, key_gap_spread: null, burst_count: 0, pause_count: 0, backspace_rate: null });
-    expect(summary.reading).toEqual({ time_on_answer: null, furthest_point: 0, scroll_backs: 0, time_before_next_action: expect.any(Number) });
+    // The answer is in the page but never on screen: a measured 0, not a missing sample.
+    expect(summary.reading).toEqual({ time_on_answer: 0, furthest_point: 0, scroll_backs: 0, time_before_next_action: 0 });
     expect(summary.pointer).toEqual({ distance_travelled: 0, hesitations: 0, misses_on_small_targets: 0 });
   });
 
@@ -205,35 +209,64 @@ describe("typing statistics", () => {
 describe("reading statistics", () => {
   it("measures time on the answer, furthest point, scroll-backs and the wait before the next action", async () => {
     mount();
-    const answer = document.querySelector('[data-slot="answer-content"]')!;
     press("Send");
+    layout(500);
+    scrollTo(scroller(), 400);
     press("Answer");
-    intersect(answer, { ratio: 0.5, visibleBottom: 200 });
     wait(4000);
-    intersect(answer, { ratio: 1, visibleBottom: 400 });
+    layout(300);
     wait(2000);
-    const list = document.createElement("div");
-    document.body.append(list);
-    scrollTo(list, 400);
-    scrollTo(list, 250);
-    scrollTo(list, 100);
-    scrollTo(list, 300);
-    scrollTo(list, 290);
-    scrollTo(list, 100);
-    intersect(answer, { ratio: 0, visibleBottom: 0 });
+    scrollTo(scroller(), 250);
+    scrollTo(scroller(), 100);
+    scrollTo(scroller(), 300);
+    scrollTo(scroller(), 290);
+    scrollTo(scroller(), 100);
+    layout(900);
     wait(3000);
     press("Send");
     const [summary] = named(await sent(), "turn_summary");
     expect(summary.reading).toEqual({ time_on_answer: 6, furthest_point: 1, scroll_backs: 2, time_before_next_action: 9 });
-    list.remove();
+  });
+
+  it("counts the first upward scroll from a position the answer was already scrolled to", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    scrollTo(scroller(), 400);
+    press("Answer");
+    scrollTo(scroller(), 250);
+    press("Send");
+    expect(named(await sent(), "turn_summary")[0].reading.scroll_backs).toBe(1);
+  });
+
+  it("counts only scrolls of the answer's own container, and starts each turn's scroll run afresh", async () => {
+    mount();
+    const sidebar = document.createElement("div");
+    sidebar.style.overflowY = "auto";
+    addStray(sidebar);
+    press("Send");
+    layout(0);
+    scrollTo(sidebar, 500);
+    scrollTo(sidebar, 100);
+    scrollTo(scroller(), 100);
+    press("Answer");
+    scrollTo(sidebar, 0);
+    scrollTo(scroller(), 50);
+    press("Send");
+    press("Answer");
+    scrollTo(scroller(), 40);
+    wait(10);
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    const [first, second] = named(await sent(), "turn_summary");
+    expect(first.reading.scroll_backs).toBe(0);
+    expect(second.reading.scroll_backs).toBe(0);
   });
 
   it("does not count time while the page is hidden", async () => {
     mount();
-    const answer = document.querySelector('[data-slot="answer-content"]')!;
     press("Send");
+    layout(0);
     press("Answer");
-    intersect(answer, { ratio: 1, visibleBottom: 400 });
     wait(2000);
     Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
     act(() => { document.dispatchEvent(new Event("visibilitychange")); });
@@ -245,15 +278,89 @@ describe("reading statistics", () => {
     expect(named(await sent(), "turn_summary")[0].reading.time_on_answer).toBe(3);
   });
 
-  it("counts a tall answer as on screen when it covers half of the screen", async () => {
+  it("moves the furthest point with the scroll even while the share of the answer in view stays the same", async () => {
     mount();
-    const answer = document.querySelector('[data-slot="answer-content"]')!;
+    press("Send");
+    layout(0, 4000);
+    press("Answer");
+    layout(-1300, 4000);
+    press("Send");
+    expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ furthest_point: 0.5 });
+  });
+
+  it("counts a tall answer as on screen while it covers half of its scroll container, and stops when it leaves", async () => {
+    mount();
+    press("Send");
+    layout(0, 4000);
+    press("Answer");
+    wait(3000);
+    layout(-3700, 4000);
+    wait(5000);
+    press("Send");
+    expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 3 });
+  });
+
+  it("clips the answer by every scrolling ancestor, not only the nearest", async () => {
+    mount();
+    const outer = document.createElement("div");
+    const inner = document.createElement("div");
+    const answer = document.createElement("div");
+    outer.style.overflowX = "hidden";
+    outer.style.overflowY = "hidden";
+    inner.style.overflowY = "auto";
+    answer.dataset.slot = "answer-content";
+    inner.append(answer);
+    outer.append(inner);
+    addStray(outer);
+    place(outer, 0, 100);
+    place(inner, 0, 700);
+    place(answer, 0, 400);
     press("Send");
     press("Answer");
-    intersect(answer, { ratio: 0.2, top: 0, height: 4000, visibleBottom: 800 });
     wait(3000);
     press("Send");
-    expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 3, furthest_point: 0.2 });
+    expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 0, furthest_point: 0.25 });
+  });
+});
+
+describe("the wait before the next action", () => {
+  const turn = async () => named(await sent(), "turn_summary")[0].reading;
+
+  it("is null with no answer", async () => {
+    mount();
+    press("Send");
+    wait(2000);
+    press("Send");
+    expect(await turn()).toMatchObject({ time_on_answer: null, time_before_next_action: null });
+  });
+
+  it("runs from the answer being shown even when the answer was never observed", async () => {
+    mount();
+    press("Send");
+    answerElement().remove();
+    press("Answer");
+    wait(1500);
+    press("Send");
+    expect(await turn()).toEqual({ time_on_answer: null, furthest_point: 0, scroll_backs: 0, time_before_next_action: 1.5 });
+  });
+
+  it("runs from the answer being shown when the answer was observed", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    wait(2500);
+    press("Send");
+    expect(await turn()).toMatchObject({ time_on_answer: 2.5, time_before_next_action: 2.5 });
+  });
+
+  it("is null when no action came before the session ended", async () => {
+    mount();
+    press("Send");
+    press("Answer");
+    wait(2000);
+    act(() => { vi.advanceTimersByTime(idle); });
+    expect(await turn()).toMatchObject({ time_before_next_action: null });
   });
 });
 
@@ -289,7 +396,7 @@ describe("pointer statistics", () => {
     mount();
     const small = document.createElement("button");
     small.getBoundingClientRect = () => ({ left: 100, top: 100, right: 110, bottom: 110, width: 10, height: 10 }) as DOMRect;
-    document.body.append(small);
+    addStray(small);
     pointer("pointerdown", document.body, 96, 105);
     pointer("pointerdown", small, 105, 105);
     pointer("pointerdown", document.body, 300, 300);
@@ -297,7 +404,6 @@ describe("pointer statistics", () => {
     press("Answer");
     act(() => { window.dispatchEvent(new Event("pointerdown")); });
     expect(named(await sent(), "turn_summary")[0].pointer.misses_on_small_targets).toBe(1);
-    small.remove();
   });
 });
 
@@ -405,5 +511,276 @@ describe("when summaries are sent", () => {
     mount();
     mount();
     expect(named(await sent(), "session_summary")).toHaveLength(1);
+  });
+});
+
+describe("a session that ends while the page still holds measurements", () => {
+  const click = () => act(() => { window.dispatchEvent(new Event("click")); });
+
+  it("reports the reading and pointer distance still buffered, through the end time", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    pointer("pointermove", document.body, 0, 0);
+    pointer("pointermove", document.body, 30, 40);
+    wait(1500);
+    click();
+    wait(idle);
+    act(() => { vi.advanceTimersByTime(idle); });
+    const [turn] = named(await sent(), "turn_summary");
+    expect(turn).toMatchObject({ reading: { time_on_answer: 1.5, time_before_next_action: null }, pointer: { distance_travelled: 50 } });
+    expect(named(await sent(), "session_summary")).toHaveLength(1);
+  });
+
+  it("settles the ending session on the first input after a clock jump, and starts the next one clean", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    pointer("pointermove", document.body, 0, 0);
+    pointer("pointermove", document.body, 30, 40);
+    wait(1500);
+    click();
+    wait(idle + 5000);
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    press("Send");
+    press("Send");
+    const events = await sent();
+    const [old, fresh] = named(events, "turn_summary");
+    expect(old).toMatchObject({ reading: { time_on_answer: 1.5 }, pointer: { distance_travelled: 50 } });
+    expect(fresh.session_id).not.toBe(old.session_id);
+    expect(fresh).toMatchObject({ reading: { time_on_answer: null, time_before_next_action: null }, pointer: { distance_travelled: 0, hesitations: 0 } });
+    expect(named(events, "session_summary").map((summary) => summary.session_id)).toEqual([old.session_id]);
+  });
+
+  it("does not carry a live tab's reading into the next session when the timer ended the first", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    act(() => { vi.advanceTimersByTime(idle); });
+    // The first input after the timer ended the session is a scroll over the old answer; none of it belongs to the new session.
+    scrollTo(scroller(), 50);
+    wait(2000);
+    press("Send");
+    press("Send");
+    const [old, fresh] = named(await sent(), "turn_summary");
+    expect(fresh.session_id).not.toBe(old.session_id);
+    expect(fresh.reading).toEqual({ time_on_answer: null, furthest_point: 0, scroll_backs: 0, time_before_next_action: null });
+  });
+
+  it("keeps the reading and distance a page had at pagehide when the session is ended later", async () => {
+    const first = mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    pointer("pointermove", document.body, 0, 0);
+    pointer("pointermove", document.body, 30, 40);
+    wait(1000);
+    const pagehide = new Event("pagehide") as PageTransitionEvent;
+    Object.defineProperty(pagehide, "persisted", { value: false });
+    act(() => { window.dispatchEvent(pagehide); });
+    first.unmount();
+    wait(idle + 60000);
+    mount();
+    const [turn] = named(await sent(), "turn_summary");
+    expect(turn).toMatchObject({ reading: { time_on_answer: 1 }, pointer: { distance_travelled: 50 } });
+  });
+});
+
+describe("a session begun before summaries existed", () => {
+  const legacyId = "9b2c1f2e-4d3a-4b5c-8d6e-7f8091a2b3c4";
+  function seedLegacy() {
+    localStorage.setItem(SESSION_RECORD_PREFIX + legacyId, JSON.stringify({ id: legacyId, mode: "light", textScale: 3, localHourBucket: "morning", lastActivity: Date.now(), lastEvent: Date.now() }));
+    sessionStorage.setItem(TAB_SESSION_KEY, JSON.stringify({ id: legacyId, released: true, started: true }));
+  }
+
+  it("measures and sends the turns made after the upgrade, on the session's own id", async () => {
+    seedLegacy();
+    mount();
+    insert(); insert(100);
+    press("Send");
+    press("Answer");
+    wait(1000);
+    press("Send");
+    const [turn] = named(await sent(), "turn_summary");
+    expect(turn).toMatchObject({ session_id: legacyId, typing: { composing_time: 0.1 }, reading: { time_before_next_action: 1 } });
+  });
+
+  it("sends no summary at its end, which is an open owner question", async () => {
+    seedLegacy();
+    mount();
+    press("Send");
+    act(() => { vi.advanceTimersByTime(idle); });
+    const events = await sent();
+    expect(named(events, "session_ended")).toHaveLength(1);
+    expect(events.filter(({ name }) => name.endsWith("_summary"))).toEqual([]);
+  });
+});
+
+describe("kinds of chat", () => {
+  const unknown = "kind_00000000-0000-4000-8000-000000000000";
+  const custom = "kind_11111111-1111-4111-8111-111111111111";
+
+  it("keeps a turn and its measurements when the message's Kind is not one the wrapper knows, leaving the Kind out", async () => {
+    mount({ kind: unknown });
+    insert(); insert(100);
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    act(() => { vi.advanceTimersByTime(idle); });
+    const events = await sent();
+    const [turn] = named(events, "turn_summary");
+    const [session] = named(events, "session_summary");
+    expect(turn.typing.composing_time).toBe(0.1);
+    expect(turn).not.toHaveProperty("kind");
+    expect(session).toMatchObject({ turns: 1, kinds: [] });
+  });
+
+  it("lists each accepted Kind once", async () => {
+    const ids = { has: (type: string, id: string) => type === "kind" && id === custom };
+    const view = render(<BrowserCaptureProvider registry={registry} ids={ids} kind={custom}><Probe /></BrowserCaptureProvider>);
+    press("Send");
+    view.rerender(<BrowserCaptureProvider registry={registry} ids={ids} kind="coding"><Probe /></BrowserCaptureProvider>);
+    press("Send");
+    view.rerender(<BrowserCaptureProvider registry={registry} ids={ids} kind={custom}><Probe /></BrowserCaptureProvider>);
+    press("Send");
+    act(() => { vi.advanceTimersByTime(idle); });
+    expect(named(await sent(), "session_summary")[0]).toMatchObject({ turns: 3, kinds: [custom, "coding"] });
+  });
+
+  it("sends the summaries when the page that claims a late end does not know a Kind the first page accepted", async () => {
+    const ids = { has: (type: string, id: string) => type === "kind" && id === custom };
+    const first = render(<BrowserCaptureProvider registry={registry} ids={ids} kind={custom}><Probe /></BrowserCaptureProvider>);
+    insert();
+    press("Send");
+    first.unmount();
+    wait(idle + 1000);
+    mount();
+    const events = await sent();
+    expect(named(events, "turn_summary")).toHaveLength(1);
+    expect(named(events, "turn_summary")[0]).not.toHaveProperty("kind");
+    expect(named(events, "session_summary")[0]).toMatchObject({ turns: 1, kinds: [] });
+  });
+});
+
+describe("input type on a summary", () => {
+  it.each(["touch", "pen"])("is %s when that press ends the turn", async (pointerType) => {
+    mount();
+    press("Send");
+    press("Answer");
+    pointer("pointerdown", document.body, 5, 5, pointerType);
+    expect(named(await sent(), "turn_summary")[0].input_type).toBe(pointerType);
+  });
+});
+
+describe("pointer rules", () => {
+  const send = () => screen.getByRole("button", { name: "Send" });
+  const smallButton = (attributes: Record<string, string> = {}) => {
+    const small = document.createElement("button");
+    for (const [name, value] of Object.entries(attributes)) small.setAttribute(name, value);
+    small.getBoundingClientRect = () => ({ left: 100, top: 100, right: 110, bottom: 110, width: 10, height: 10 }) as DOMRect;
+    addStray(small);
+    return small;
+  };
+  const finish = async () => {
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    return named(await sent(), "turn_summary")[0].pointer;
+  };
+
+  it("counts no hesitation when the pointer moved on the control just before the press", async () => {
+    mount();
+    pointer("pointermove", send(), 5, 5);
+    wait(1200);
+    pointer("pointermove", send(), 60, 5);
+    wait(100);
+    pointer("pointerdown", send(), 60, 5);
+    expect((await finish()).hesitations).toBe(0);
+  });
+
+  it("counts a hesitation when the pointer stayed within a few pixels of its resting place for a second", async () => {
+    mount();
+    pointer("pointermove", send(), 5, 5);
+    pointer("pointermove", send(), 7, 6);
+    wait(1000);
+    pointer("pointerdown", send(), 7, 6);
+    expect((await finish()).hesitations).toBe(1);
+  });
+
+  it("counts a press just outside an enabled small control, but not inside its box or beside a disabled one", async () => {
+    mount();
+    smallButton();
+    smallButton({ "aria-disabled": "true" });
+    smallButton({ disabled: "" });
+    pointer("pointerdown", document.body, 105, 105);
+    expect((await finish()).misses_on_small_targets).toBe(0);
+  });
+
+  it("counts a press just outside the box", async () => {
+    mount();
+    smallButton();
+    pointer("pointerdown", document.body, 96, 105);
+    expect((await finish()).misses_on_small_targets).toBe(1);
+  });
+
+  it("does not count a press just outside a control that is only disabled", async () => {
+    mount();
+    smallButton({ "aria-disabled": "true" });
+    pointer("pointerdown", document.body, 96, 105);
+    expect((await finish()).misses_on_small_targets).toBe(0);
+  });
+});
+
+describe("the session's typing", () => {
+  it("leaves out a draft that was never sent", async () => {
+    mount();
+    insert(); insert(250);
+    act(() => { vi.advanceTimersByTime(idle); });
+    const [session] = named(await sent(), "session_summary");
+    expect(session).toMatchObject({ turns: 0 });
+    expect(session.typing).toEqual({ composing_time: null, mean_key_gap: null, key_gap_spread: null, burst_count: 0, pause_count: 0, backspace_rate: null });
+  });
+
+  it("pools the sent messages only, counting what was typed and deleted in each before it went out", async () => {
+    mount();
+    insert(); insert(100); remove(100);
+    press("Send");
+    wait(5000);
+    insert(); insert(300);
+    press("Send");
+    insert(); insert(2500);
+    act(() => { vi.advanceTimersByTime(idle); });
+    const [session] = named(await sent(), "session_summary");
+    expect(session.turns).toBe(2);
+    expect(session.typing).toMatchObject({ composing_time: 0.5, mean_key_gap: 0.167, burst_count: 1, pause_count: 0, backspace_rate: 0.2 });
+  });
+});
+
+describe("a temporary chat that needs a session id", () => {
+  const records = () => Object.keys(sessionStorage).filter((key) => key.startsWith(SESSION_RECORD_PREFIX)).map((key) => JSON.parse(sessionStorage.getItem(key)!));
+  const view = (temporary: boolean) => <BrowserCaptureProvider registry={registry} sessionRequired temporary={temporary}><Probe /></BrowserCaptureProvider>;
+
+  it("writes no summary state and sends nothing, and the normal chat after it holds no temporary measurements", async () => {
+    const chat = render(view(false));
+    insert();
+    press("Send");
+    const sentBefore = (await sent()).length;
+    chat.rerender(view(true));
+    insert(100); insert(100);
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    expect(records().every((record) => !("summary" in record))).toBe(true);
+    expect(sessionStorage.getItem(TAB_SESSION_KEY)).not.toBeNull();
+    expect((await sent()).length).toBe(sentBefore);
+    chat.rerender(view(false));
+    insert();
+    press("Send");
+    act(() => { vi.advanceTimersByTime(idle); });
+    // The temporary chat has a session of its own, never ended or summarized. Without Web Locks a page ends only its current session.
+    expect(named(await sent(), "session_summary").map(({ turns }) => turns)).toEqual([1]);
   });
 });

@@ -49,9 +49,11 @@ function addKeystroke(typing: Typing, at: number, deletion: boolean) {
   if (deletion) typing.deletes += 1;
 }
 
-export function keystroke(summary: Summary, at: number, deletion: boolean) {
-  addKeystroke(summary.typing, at, deletion);
-  addKeystroke(summary.message, at, deletion);
+export const keystroke = (summary: Summary, at: number, deletion: boolean) => addKeystroke(summary.message, at, deletion);
+
+/** Pools a sent message's typing into the session's. Samples never cross a message boundary. */
+function pool(into: Typing, from: Typing) {
+  for (const key of ["keys", "deletes", "bursts", "pauses", "composing", "gaps", "gapSum", "gapSumSq"] as const) into[key] += from[key];
 }
 
 /** Any input the session's activity listener hears. Each one adds the time since the last, up to a cap. */
@@ -74,16 +76,15 @@ export function typingStats(typing: Typing) {
   };
 }
 
-/** A message goes out: its typing becomes the turn's, and the session's typing starts a new message. */
+/** A message goes out: its typing becomes the turn's and joins the session's. A draft never sent joins neither. */
 export function sendMessage(summary: Summary, at: number, scope: Scope) {
   summary.turns += 1;
   if (scope.kind && !summary.kinds.includes(scope.kind)) summary.kinds.push(scope.kind);
   summary.turn.sentAt = at;
   summary.turn.typing = summary.message;
   summary.turn.scope = scope;
+  pool(summary.typing, summary.message);
   summary.message = emptyTyping();
-  summary.typing.last = undefined;
-  summary.typing.run = 0;
 }
 
 /** The answer has finished rendering. Returns whether a turn is now being read. */

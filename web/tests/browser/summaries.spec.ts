@@ -1,0 +1,163 @@
+import { gunzipSync } from "node:zlib";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+
+test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
+
+const first = "550e8400-e29b-41d4-a716-446655440050";
+const second = "550e8400-e29b-41d4-a716-446655440051";
+type Sent = { event: string; properties: Record<string, unknown> };
+
+async function watchEvents(context: BrowserContext) {
+  const events: Sent[] = [];
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => false });
+    Object.defineProperty(navigator, "userAgentData", { get: () => undefined });
+  });
+  await context.route("http://posthog.invalid/**", async (route) => {
+    const request = route.request();
+    const body = request.postDataBuffer();
+    if (body && new URL(request.url()).pathname === "/e/") {
+      const payload = JSON.parse((body[0] === 0x1f && body[1] === 0x8b ? gunzipSync(body) : body).toString());
+      events.push(...payload.batch);
+    }
+    await route.fulfill({ json: { status: 1 }, headers: {
+      "access-control-allow-origin": request.headers().origin ?? "*",
+      "access-control-allow-credentials": "true",
+    } });
+  });
+  return events;
+}
+
+const named = (events: Sent[], name: string) => events.filter(({ event }) => event === name);
+const typing = ["backspace_rate", "burst_count", "composing_time", "key_gap_spread", "mean_key_gap", "pause_count"];
+const shared = ["contracts_version", "device_class", "distinct_id", "event_id", "input_type", "layout_version", "name", "registry_version", "session_id", "timestamp", "token"];
+/** Strings a summary may carry: ids, closed values and the time. Every other leaf is a number or null. */
+const strings = new Set(["name", "event_id", "timestamp", "session_id", "conversation_id", "device_class", "input_type", "local_hour_bucket", "day_type", "distinct_id", "token"]);
+
+/** What may cross the wire: exactly these keys, nested groups included, and no string where a number belongs. */
+function expectOnlyAllowed(properties: Record<string, unknown>, own: Record<string, string[]>, optional: string[] = []) {
+  const keys = (value: unknown) => Object.keys(value as object).sort();
+  const top = Object.keys(own).concat(shared).filter((key) => !(optional.includes(key) && !(key in properties))).sort();
+  expect(keys(properties)).toEqual(top);
+  for (const [group, allowed] of Object.entries(own)) if (allowed.length) expect(keys(properties[group])).toEqual(allowed);
+  const leaves = (value: unknown, path: string): [string, unknown][] => value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.entries(value).flatMap(([key, inner]) => leaves(inner, path ? `${path}.${key}` : key))
+    : [[path, value]];
+  for (const [path, value] of leaves(properties, "")) {
+    if (path === "kinds") expect(Array.isArray(value) && value.every((kind) => /^(casual|coding|writing|analysis|other|kind_[0-9a-f-]{36})$/.test(String(kind)))).toBe(true);
+    else if (strings.has(path)) expect(typeof value).toBe("string");
+    else expect(["number", "object"], `${path} must be a number or null`).toContain(typeof value);
+  }
+}
+const turnKeys = (extra: string[] = []) => ({ typing, reading: ["furthest_point", "scroll_backs", "time_before_next_action", "time_on_answer"], pointer: ["distance_travelled", "hesitations", "misses_on_small_targets"], ...Object.fromEntries(extra.map((key) => [key, []])) });
+const sessionKeys = { typing, duration: [], active_time: [], turns: [], kinds: [], local_hour_bucket: [], day_type: [] };
+
+async function stubChat(page: Page, answer: string) {
+  await page.route("**/api/conversations", (route) => route.fulfill({ json: [
+    { id: first, title: "First conversation" }, { id: second, title: "Second conversation" },
+  ] }));
+  await page.route("**/api/conversations/*", (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-1);
+    return route.fulfill({ json: { id, title: id === first ? "First conversation" : "Second conversation", messages: [] } });
+  });
+  await page.route("**/api/quota", (route) => route.fulfill({ json: { state: "unknown", windows: [], resets_at: null } }));
+  await page.route("**/api/chat", (route) => route.fulfill({
+    status: 200, headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" },
+    body: [
+      { type: "start", messageId: "assistant" },
+      { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: answer },
+      { type: "text-end", id: "text" },
+      { type: "finish" },
+    ].map((part) => `data: ${JSON.stringify(part)}\n\n`).join("") + "data: [DONE]\n\n",
+  }));
+}
+
+test("real typing, reading and clicks become turn and session summaries with only the allowed keys and no content", async ({ context, page }) => {
+  const prompt = "Zebra quartz private prompt";
+  const answer = "Zebra quartz private answer.";
+  const events = await watchEvents(context);
+  await page.clock.install();
+  await stubChat(page, answer);
+  await page.goto("/chat.html");
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await page.getByRole("textbox", { name: "Message" }).click();
+  await page.keyboard.type(prompt, { delay: 20 });
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(answer)).toBeVisible();
+  await expect.poll(() => named(events, "answer_shown")).toHaveLength(1);
+  await page.mouse.move(40, 40);
+  await page.mouse.move(240, 340);
+  await page.getByRole("button", { name: /Second conversation/ }).click();
+  await expect.poll(() => named(events, "turn_summary")).toHaveLength(1);
+  const [turn] = named(events, "turn_summary");
+  expect(turn.properties).toMatchObject({
+    conversation_id: first,
+    typing: { backspace_rate: expect.closeTo(1 / (prompt.length + 1), 3), pause_count: 0 },
+    reading: { scroll_backs: 0 },
+  });
+  expect((turn.properties.typing as { burst_count: number }).burst_count).toBeGreaterThan(0);
+  expect((turn.properties.pointer as { distance_travelled: number }).distance_travelled).toBeGreaterThan(200);
+  expectOnlyAllowed(turn.properties, turnKeys(["conversation_id"]));
+
+  await page.clock.fastForward("31:00");
+  await expect.poll(() => named(events, "session_summary")).toHaveLength(1);
+  const [session] = named(events, "session_summary");
+  expect(session.properties).toMatchObject({ turns: 1, kinds: [], typing: { burst_count: (turn.properties.typing as { burst_count: number }).burst_count } });
+  expectOnlyAllowed(session.properties, sessionKeys);
+  for (const privateText of ["Zebra", "quartz", prompt, answer]) expect(JSON.stringify(events)).not.toContain(privateText);
+});
+
+// The reading fixture is a 3,000 px answer in a 400 px scroll container, with 2,000 px of room after it.
+async function read(page: Page, context: BrowserContext, query = "") {
+  const events = await watchEvents(context);
+  await page.clock.install();
+  await page.goto(`/tests/browser/reading-fixture.html${query}`);
+  const list = page.getByTestId("list");
+  // Resolves once the browser has delivered the scroll event: several scrolls in one frame make one event.
+  const scroll = (top: number) => list.evaluate((node, value) => new Promise<void>((resolve) => {
+    node.addEventListener("scroll", () => resolve(), { once: true });
+    node.scrollTop = value;
+  }), top);
+  const furthestAt = (top: number) => (top + 400) / 3000;
+  return { events, scroll, furthestAt, send: () => page.getByRole("button", { name: "Send" }).click(), answer: () => page.getByRole("button", { name: "Answer" }).click(), finish: async () => {
+    await page.getByTestId("outside").click();
+    await expect.poll(() => named(events, "turn_summary")).toHaveLength(1);
+    return named(events, "turn_summary")[0].properties as unknown as { reading: { time_on_answer: number | null; furthest_point: number; scroll_backs: number; time_before_next_action: number } };
+  } };
+}
+
+test("reading a tall answer moves progress with the scroll while the share in view stays the same, and counts time only while it covers the container", async ({ context, page }) => {
+  const reading = await read(page, context);
+  await reading.send();
+  await reading.scroll(3200);
+  await reading.answer();
+  // Not on screen yet: the answer is above the visible part of the container.
+  await page.clock.runFor(4000);
+  await reading.scroll(0);
+  await page.clock.runFor(3000);
+  await reading.scroll(1000);
+  await page.clock.runFor(2000);
+  await reading.scroll(2200);
+  await page.clock.runFor(1000);
+  await reading.scroll(3200);
+  await page.clock.runFor(4000);
+  const { reading: result } = await reading.finish();
+  expect(result.furthest_point).toBeCloseTo(reading.furthestAt(2200), 1);
+  expect(result.time_on_answer).toBeGreaterThanOrEqual(6);
+  expect(result.time_on_answer).toBeLessThan(7);
+  expect(result.scroll_backs).toBe(1);
+  expect(result.time_before_next_action).toBeGreaterThanOrEqual(14);
+});
+
+test("an answer clipped by an outer box is not on screen however its own container is scrolled", async ({ context, page }) => {
+  const reading = await read(page, context, "?clipped");
+  await reading.send();
+  await reading.answer();
+  await page.clock.runFor(4000);
+  await reading.scroll(1000);
+  await page.clock.runFor(4000);
+  const { reading: result } = await reading.finish();
+  expect(result.time_on_answer).toBeLessThan(1);
+});

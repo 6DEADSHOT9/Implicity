@@ -54,11 +54,15 @@ export function createValidatedCapture({ context: contextSource, registry, send,
     inputType = inputStates.get(window) ?? { current: getInputType(window.matchMedia("(pointer: fine)").matches ? "fine" : window.matchMedia("(pointer: coarse)").matches ? "coarse" : "none") };
     if (!inputStates.has(window)) {
       inputStates.set(window, inputType);
-      window.addEventListener("pointerdown", (event) => { inputType.current = ["mouse", "touch", "pen"].includes(event.pointerType) ? event.pointerType as typeof inputType.current : "mouse"; }, { passive: true });
+      window.addEventListener("pointerdown", (event) => { inputType.current = ["mouse", "touch", "pen"].includes(event.pointerType) ? event.pointerType as typeof inputType.current : "mouse"; }, { passive: true, capture: true });
     }
   }
+  const known = (kind: string) => coreKinds.has(kind) || ids.has("kind", kind);
   return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
     if (isExcludedEvent(fields.name)) return false;
+    // A summary keeps its measurements when a Kind is not one this page knows (a late claim by another page): the Kind is left out.
+    if (fields.name === "session_summary") fields = { ...fields, kinds: [...new Set(fields.kinds.filter(known))] };
+    if (stamp?.scope?.kind && !known(stamp.scope.kind)) stamp = { ...stamp, scope: { ...stamp.scope, kind: undefined } };
     const context = typeof contextSource === "function" ? contextSource() : contextSource;
     const sessionEvent = fields.name === "session_started" || fields.name === "session_ended" || fields.name === "session_summary";
     // An event stamped with its own scope (a turn summary) belongs to that conversation, not the page's current one.
@@ -144,7 +148,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
   const holder = useMemo(() => {
     if (!active && !sessionRequired) return;
     const tab = safeStore(() => sessionStorage);
-    if (!active) return createSessionHolder({ tab, shared: tab, lock: null, emit: (_event, _stamp, claim) => claim?.() ?? true });
+    if (!active) return createSessionHolder({ tab, shared: tab, lock: null, measure: false, emit: (_event, _stamp, claim) => claim?.() ?? true });
     return createSessionHolder({
       tab, shared: safeStore(() => localStorage), top: window.top === window,
       emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim),
@@ -163,10 +167,9 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       holder.ensureActive();
       // One clock reading stamps the event and becomes the session's last event time.
       const at = Date.now();
-      if (!capture(event, producer, { session_id: holder.id, timestamp: at })) return;
-      holder.recordEvent(at);
-      // Only a kind the wrapper accepts reaches a summary, so an unknown one is left out.
-      signalsRef.current?.onEvent(event.name, at, { ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind ? { kind } : {}) });
+      if (capture(event, producer, { session_id: holder.id, timestamp: at })) holder.recordEvent(at);
+      // A turn is measured whether or not its event was accepted. Only a Kind the wrapper knows is kept with it.
+      signalsRef.current?.onEvent(event.name, at, { ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind && (coreKinds.has(kind) || ids.has("kind", kind)) ? { kind } : {}) });
     };
   }, [holder, active, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
