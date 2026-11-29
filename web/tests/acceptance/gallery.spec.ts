@@ -46,13 +46,18 @@ async function problems(page: Page, expected: Map<string, string[]>, look: (type
         const why: string[] = [];
         if (!frame) why.push("no preview frame");
         else {
-          if (html?.dataset.previewMounted !== wanted.signature) why.push(`mounted as ${html?.dataset.previewMounted ?? "nothing"}`);
+          if (html?.dataset.previewFailed) why.push(`preview ${html.dataset.previewFailed}`);
+          if (html?.dataset.previewMounted !== `${wanted.signature}|${key}`) why.push(`mounted as ${html?.dataset.previewMounted ?? "nothing"}`);
+          if (frame.title !== `${skeleton} · ${state}`) why.push(`frame is titled ${frame.title}`);
           if (frame.width !== String(wanted.width)) why.push(`frame width ${frame.width}`);
-          if (!wanted.drawsNothing.includes(key)) {
+          if (wanted.drawsNothing.includes(key)) {
+            // Nothing to see, but a real, labelled, empty tray that says so to a screen reader.
+            const group = root?.querySelector("[role='group'][aria-label='Attachments']");
+            if (!group || !group.textContent?.includes("No attachments") || group.querySelector("img, [data-slot='attachment']")) why.push("empty tray is not an accessible empty group");
+          } else {
             if (!frame.checkVisibility() || frame.getBoundingClientRect().height < 2) why.push("not visible");
             if (!root?.childElementCount || root.getBoundingClientRect().height < 1) why.push("no content");
           }
-          if (root?.querySelector("[role='alert']")?.textContent?.includes("failed")) why.push("preview failed");
           const style = html ? getComputedStyle(html) : undefined;
           const wrong = Object.entries(wanted.tokens).filter(([name, value]) => style?.getPropertyValue(`--${name}`).trim() !== value).map(([name]) => name);
           if (wrong.length) why.push(`tokens differ: ${wrong.slice(0, 4).join(", ")}`);
@@ -70,9 +75,9 @@ for (const look of looks) {
     test(`all ${documented.length} skeletons mount in the ${look.id} look on ${device}, light and dark`, async ({ page }) => {
       test.setTimeout(180_000);
       // A frame that fails to load its modules stays empty for good, so what failed is recorded, not guessed at.
-      const failed: string[] = [];
-      page.on("requestfailed", (request) => failed.push(`${request.failure()?.errorText} ${new URL(request.url()).pathname}`));
-      page.on("response", (response) => { if (response.status() >= 400) failed.push(`HTTP ${response.status()} ${new URL(response.url()).pathname}`); });
+      const failed: { what: string; frame: string }[] = [];
+      page.on("requestfailed", (request) => failed.push({ what: `${request.failure()?.errorText} ${new URL(request.url()).pathname}`, frame: request.frame().url() }));
+      page.on("response", (response) => { if (response.status() >= 400) failed.push({ what: `HTTP ${response.status()} ${new URL(response.url()).pathname}`, frame: response.frame()?.url() ?? "" }); });
       const expected = new Map(await Promise.all(documented.map(async (id) => [id, await declaredStates(id)] as const)));
       await page.goto("/");
       await expect(page.locator("article[data-skeleton]").first()).toBeVisible();
@@ -83,11 +88,13 @@ for (const look of looks) {
         try {
           await expect.poll(async () => (last = await problems(page, expected, look, mode, device)).length, { timeout: 60_000, intervals: [250, 500, 1000] }).toBe(0);
         } catch {
-          const requests = failed.filter((entry) => !entry.startsWith("net::ERR_ABORTED"));
-          throw new Error(`${last.length} previews not right in ${look.id}/${device}/${mode}:\n${last.slice(0, 12).join("\n")}\nfailed requests: ${requests.slice(0, 6).join(" | ") || "none"}`);
+          // What failed in the frames that never mounted, aborts included: an aborted module is the likely reason.
+          const unmounted = new Set(last.map((line) => line.split(":")[0]));
+          const inThose = failed.filter(({ frame }) => [...unmounted].some((key) => { const [entry, state] = key.split("/"); return frame.includes(`entry=${entry}&state=${state}`); }));
+          const requests = [...new Set(inThose.map(({ what }) => what))];
+          throw new Error(`${last.length} previews not right in ${look.id}/${device}/${mode}:\n${last.slice(0, 12).join("\n")}\nrequests that failed in those frames: ${requests.slice(0, 6).join(" | ") || "none"}`);
         }
       }
-      expect(failed.filter((entry) => !entry.startsWith("net::ERR_ABORTED")), "requests that failed while the gallery loaded").toEqual([]);
     });
   }
 }

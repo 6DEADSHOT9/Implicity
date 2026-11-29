@@ -5,7 +5,8 @@ import { expect, test } from "@playwright/test";
 // Stage 1 check 4 (docs/stage-1-spec.md): behaviour events reach the event store with no message content (rule 2).
 // This drives a real chat in a real browser and records which session and chat it was; the acceptance runner then
 // reads that session's stored events back and checks them against the event contract (scripts/acceptance.py).
-// What it exercises: typed text, the keys pressed while typing, the send, and the answer or its failure. Stage 1
+// What it exercises: typed text, the keys pressed while typing, the send, the answer or its failure, and (for a
+// completed answer) the turn's summary, which the next action sends. Stage 1
 // chat has attachments off, so no file name reaches the composer here; file-name and key stripping are covered
 // by the capture tests, and the file-enabled Composer fixture exercises a real attachment.
 const runFile = process.env.ACCEPTANCE_RUN_FILE!;
@@ -54,6 +55,8 @@ test("a real chat sends its events from a known session and chat", async ({ page
   await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0, { timeout: 120_000 });
   await expect(page.getByRole("button", { name: "Submit" })).toBeVisible();
   const completedReply = (await page.getByRole("alert").count()) === 0 && (await answer.count()) > 0;
+  // The first action after a finished answer ends its turn and sends the turn's summary.
+  if (completedReply) await page.mouse.click(2, 2);
   const shown = (await answer.allInnerTexts()).filter((text) => text.trim().length > 3);
 
   mkdirSync(dirname(runFile), { recursive: true });

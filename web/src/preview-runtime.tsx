@@ -5,9 +5,16 @@ import type { propsSchema } from "./registry/WidgetPicker/schema";
 import type { z } from "zod";
 import { ChangeNoticeToastHost } from "./components/change-notice-toast-host";
 
-class PreviewBoundary extends Component<{ children: ReactNode; label: string }, { failed: boolean }> {
+// Rendered only when everything beside it rendered: if the preview throws, React drops this too, so it never reports.
+function Rendered({ onRendered }: { onRendered?: () => void }) {
+  useEffect(() => onRendered?.(), [onRendered]);
+  return null;
+}
+
+class PreviewBoundary extends Component<{ children: ReactNode; label: string; onFailed?: () => void }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { this.props.onFailed?.(); }
   render() { return this.state.failed ? <p style={{ color: "var(--destructive)" }} role="alert">{this.props.label}: preview failed</p> : this.props.children; }
 }
 
@@ -41,7 +48,7 @@ function WidgetPickerExample({ entry, props }: { entry: SkeletonEntry; props: z.
   }} />;
 }
 
-function PreviewExample({ entry, props, slots, label }: { entry: SkeletonEntry; props: Record<string, unknown>; slots: Record<string, ReactNode>; label: string }) {
+function PreviewExample({ entry, props, slots, label, onRendered, onFailed }: { entry: SkeletonEntry; props: Record<string, unknown>; slots: Record<string, ReactNode>; label: string; onRendered?: () => void; onFailed?: () => void }) {
   const [exampleProps, setExampleProps] = useState(props);
   useEffect(() => setExampleProps(props), [props]);
   const update = (key: string) => (value: unknown) => setExampleProps((current) => ({ ...current, [key]: value }));
@@ -55,9 +62,9 @@ function PreviewExample({ entry, props, slots, label }: { entry: SkeletonEntry; 
     ...(Object.hasOwn(exampleProps, "open") ? { onOpenChange: update("open") } : {}),
     ...(Object.hasOwn(exampleProps, "docked") ? { onDockChange: update("docked") } : {}),
   };
-  return <PreviewBoundary label={label}>{entry.id === "WidgetPicker"
+  return <PreviewBoundary label={label} onFailed={onFailed}>{entry.id === "WidgetPicker"
     ? <WidgetPickerExample entry={entry} props={props as z.infer<typeof propsSchema>} />
-    : <entry.Component props={exampleProps} slots={slots} onAction={onAction} interactions={interactions} />}</PreviewBoundary>;
+    : <entry.Component props={exampleProps} slots={slots} onAction={onAction} interactions={interactions} />}<Rendered onRendered={onRendered} /></PreviewBoundary>;
 }
 
 export function mountPreview(loadEntry: (id: string) => Promise<SkeletonEntry | undefined>) {
@@ -112,8 +119,6 @@ export function mountPreview(loadEntry: (id: string) => Promise<SkeletonEntry | 
   };
   const onMounted = (version: number) => {
     mounted = true;
-    // Observable proof that this preview mounted with these settings, for the gallery's tests.
-    if (config) document.documentElement.dataset.previewMounted = [config.look, config.mode, config.deviceClass, config.density, config.textSize].join("|");
     getComputedStyle(previewRoot).fontFamily;
     previewRoot.getBoundingClientRect();
     void document.fonts.ready.then(() => {
@@ -141,6 +146,8 @@ export function mountPreview(loadEntry: (id: string) => Promise<SkeletonEntry | 
     fontsLoaded = false;
     previousHeight = -1;
     delete document.documentElement.dataset.previewMounted;
+    delete document.documentElement.dataset.previewFailed;
+    if (!(entry && state)) document.documentElement.dataset.previewFailed = "unavailable";
     document.documentElement.style.cssText = styles;
     Object.assign(document.documentElement.dataset, {
       texture, look: config.look, mode: config.mode, density: config.density,
@@ -149,7 +156,10 @@ export function mountPreview(loadEntry: (id: string) => Promise<SkeletonEntry | 
     document.body.className = "gallery-preview-root";
     document.body.dataset.previewState = state?.id;
     const preview = <PreviewMounted onMounted={onMounted} version={version}>{entry && state
-      ? <PreviewExample entry={entry} props={state.props} slots={state.slots ?? {}} label={`${entry.id} · ${state.id}`} />
+      ? <PreviewExample entry={entry} props={state.props} slots={state.slots ?? {}} label={`${entry.id} · ${state.id}`}
+        // Observable proof that the intended entry and state rendered under these settings, for the gallery's tests.
+        onRendered={() => { if (version === renderVersion && config) document.documentElement.dataset.previewMounted = [config.look, config.mode, config.deviceClass, config.density, config.textSize, `${entry!.id}/${state!.id}`].join("|"); }}
+        onFailed={() => { document.documentElement.dataset.previewFailed = "error"; }} />
       : <p role="alert">Preview unavailable</p>}<ChangeNoticeToastHost mode={config.mode === "dark" ? "dark" : "light"} /></PreviewMounted>;
     if (import.meta.env.VITE_GALLERY_CAPTURE_ENABLED !== "true") {
       root.render(preview);

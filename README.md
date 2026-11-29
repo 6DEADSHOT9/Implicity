@@ -61,8 +61,9 @@ line, `setup-status: ...`, that says where it stopped.
 4. Open <http://localhost:5173/chat.html> for the chat and <http://localhost:5173/> for the component
    gallery. `make down` stops the stack and keeps its data (Hermes's sign-in lives in a volume).
 
-
-owner; `make acceptance` reports its pass at the end of step 3's repeat run.
+Setup is the one command. Its first run stops for the two things only a person can do, the event store's
+key and the Codex sign-in, and each stop says what to do. A repeat `make setup` that brings every service up
+healthy and changes nothing is the proof that it worked.
 
 Setup stops with exit code 2 at both stopping points, so read the `setup-status` line, not the code. The
 event store page opens only in an interactive terminal; set `IMPLICITY_SETUP_NO_BROWSER=1` to keep it
@@ -76,24 +77,27 @@ it on a quiet machine. It creates the event store's account and key itself, as y
 
 | Check | How it is proved |
 | --- | --- |
-| 1. One command brings the whole system up | `make setup` stops at each point it names, every service is healthy after every run, and the repeat run, where this check passes, changes nothing (containers, `.env`, Hermes's model and tool server, migrations) |
-| 2. A chat works through Hermes on Codex | Hermes is set to the configured provider and signed in to it; a real turn completes; a second turn calls Catalogue and then Render, and the stored answer carries Render's spec id |
-| 3. The gallery shows all 39 skeletons in three looks, on desktop and tablet | every skeleton listed in `docs/components.md` and every state it declares has one card with a mounted, visible preview carrying the look's tokens, in light and dark |
-| 4. Behaviour events reach the event store with no message content | a real chat in a browser; that session's stored events are read back and each must be a contract event with exactly the contract's fields, none may hold what was typed or answered, and the chat's own events must all be there |
+| 1. One command brings the whole system up | `make setup` stops at each point it names, every service is healthy after every run, and the repeat run, where this check passes, changes nothing: the same containers started at the same times, the same `.env`, Hermes's model and tool server, migration state and registered event store queries. Acceptance runs the repeat at the sign-in stop, so it needs no one to sign in |
+| 2. A chat works through Hermes on Codex | Hermes is set to the configured provider and signed in to it; a real turn completes; a second turn calls Catalogue, which succeeds, and then Render, which succeeds with a spec id in the app's UUID form, and the new stored answer of that turn carries the same id |
+| 3. The gallery shows all 39 skeletons in three looks, on desktop and tablet | every skeleton listed in `docs/components.md` and every state it declares has one card with a preview that reports it rendered that very entry and state (a placeholder does not count), visible, in the look's tokens, in light and dark. The one skeleton that draws nothing, the empty `AttachmentTray`, must still have its card, its mounted identity and its accessible "No attachments" group |
+| 4. Behaviour events reach the event store with no message content | a real chat in a browser, followed by one more action so a completed answer's turn ends; that session's stored events are read back and each must be a contract event with exactly the contract's fields plus only the store's documented `$ip` and `$sent_at`, none may hold what was typed or answered, and the chat's own `answer_shown` and `turn_summary` must be there |
 | 5. The engine demo adapts one dimension from canned counts, with Undo | Playwright drives the real demo: the dimension changes, Undo restores it, and it stays restored after a reload |
 
 Check 4 types text and keys and reads an answer or its failure. Stage 1 chat has attachments off, so no file
 name reaches it; file-name and key stripping are covered by the capture tests, and the file-enabled Composer
 fixture exercises a real attachment.
 
-Check 2 needs you. Until Hermes is signed in it reports `NEEDS A PERSON` and prints a command to paste, and
-leaves the stack running. Then run `make acceptance-stack` in the printed directory for checks 2 to 5.
+Check 2 needs you. Until Hermes is signed in it reports `NEEDS A PERSON`, leaves the stack running, and prints
+the commands to run. Every one of them names the stack's own Compose project, file and `.env`, and quotes its
+paths, so they work from any directory and whatever `COMPOSE_*` variables your shell has exported. Paste the
+sign-in command it prints, then the resume command, which runs checks 2 to 5 again. A directory left running
+records its own project in its `.env`, and `make acceptance-stack` there uses that one, not an exported name.
 The script exits 0 when every check passed, 1 when one failed and 3 when nothing failed but a check needs a
 person; `make` shows 3 as `Error 3` and exits 2 itself.
 
-Stopping a stack that acceptance left running: `make down` stops it and keeps its data. To remove it
-completely, run `docker compose down --volumes --remove-orphans` in the same directory, then delete the
-directory. A run that needed no one removes its own project and clone when it finishes.
+To stop a stack that acceptance left running and keep its data, or to remove it completely, use the stop and
+remove commands it printed; remove the directory afterwards. A run that needed no one removes its own project
+and its clone when it finishes, and keeps the clone, saying so, if the removal did not succeed.
 
 `make acceptance-stack` on your own stack runs checks 2 to 5 there. Check 4 reads events back with a key that
 can only query, made for the run through the event source and deleted before the run ends, whether it passes
