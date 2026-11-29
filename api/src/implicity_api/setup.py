@@ -246,8 +246,12 @@ def ensure_env(
     return values
 
 
-def _run(args: list[str], *, capture=False, env=None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, check=True, text=True, capture_output=capture, env=env)
+def _run(
+    args: list[str], *, capture=False, env=None, input=None
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args, check=True, text=True, capture_output=capture, env=env, input=input
+    )
 
 
 def _healthy_stack() -> bool:
@@ -332,6 +336,31 @@ def _refresh_capture() -> None:
     )
 
 
+MCP_URL = "http://api-development:8000/mcp"
+HERMES = ["docker", "compose", "--profile", "development"]
+
+
+def _register_tool_server() -> None:
+    """Point Hermes at Implicity's tool server, or the model never sees `render`."""
+    listing = _run(
+        [*HERMES, "exec", "-T", "hermes", "hermes", "mcp", "list"], capture=True
+    ).stdout
+    if re.search(r"(?m)^\s*implicity\s", listing):
+        print("Hermes tools: already registered (skipped)")
+        return
+    # `hermes mcp add` asks two questions: whether the server needs authentication
+    # (no: it is reachable only on the stack's network) and whether to enable all tools.
+    _run(
+        [*HERMES, "exec", "-T", "hermes", "hermes", "mcp", "add", "implicity"]
+        + ["--url", MCP_URL],
+        capture=True,
+        input="n\nY\n",
+    )
+    # Hermes reads its tool servers when it starts.
+    _run([*HERMES, "restart", "hermes"])
+    print("Hermes tools: registered")
+
+
 def _setup() -> int:
     if not memory_sufficient(total_memory()):
         print(TOO_SMALL, file=sys.stderr)
@@ -395,6 +424,7 @@ def _setup() -> int:
     if event_store_status:
         return event_store_status
 
+    _register_tool_server()
     auth_status = _codex_auth_status()
     if auth_status == "logged-out":
         print(

@@ -777,3 +777,36 @@ def test_memory_preflight_runs_before_the_workspace_is_installed():
     assert "Error" not in result.stderr
     assert result.returncode == 0
     assert "Memory: OK" in result.stdout
+
+
+def _tool_registration(monkeypatch, listing):
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        output = listing if args[-2:] == ["mcp", "list"] else ""
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    monkeypatch.setattr(setup.subprocess, "run", run)
+    return calls
+
+
+def test_setup_registers_the_tool_server_with_hermes_once(monkeypatch, capsys):
+    calls = _tool_registration(monkeypatch, "  No MCP servers configured.\n")
+    setup._register_tool_server()
+    added = [(a, k) for a, k in calls if a[-5:-2] == ["mcp", "add", "implicity"]]
+    assert len(added) == 1
+    args, kwargs = added[0]
+    assert args[-2:] == ["--url", "http://api-development:8000/mcp"]
+    assert kwargs["input"] == "n\nY\n"
+    assert any(a[-2:] == ["restart", "hermes"] for a, _ in calls)
+    assert "Hermes tools: registered" in capsys.readouterr().out
+
+
+def test_setup_leaves_a_registered_tool_server_alone(monkeypatch, capsys):
+    listing = "  implicity        http://api-development:80...   all   ✓ enabled\n"
+    calls = _tool_registration(monkeypatch, listing)
+    setup._register_tool_server()
+    assert not any("add" in a for a, _ in calls)
+    assert not any("restart" in a for a, _ in calls)
+    assert "Hermes tools: already registered (skipped)" in capsys.readouterr().out
