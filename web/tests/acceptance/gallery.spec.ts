@@ -1,41 +1,93 @@
-import { expect, test } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { expect, test, type Page } from "@playwright/test";
 import defaultLook from "../../../contracts/looks/default.json" with { type: "json" };
 import focusedLook from "../../../contracts/looks/focused.json" with { type: "json" };
 import notebookLook from "../../../contracts/looks/notebook.json" with { type: "json" };
 import { selectGallerySettings } from "../browser/gallery-test-helpers";
 
-// Stage 1 check 3 (docs/stage-1-spec.md): the gallery shows all 39 component skeletons in three looks, on desktop and tablet.
-const SKELETONS = 39;
+// Stage 1 check 3 (docs/stage-1-spec.md): the gallery shows all 39 component skeletons in three looks, on desktop and
+// tablet. For every skeleton in docs/components.md, and every state its meta declares, in each look, on each device, in
+// light and dark: there is exactly one card, its preview mounted with those settings, is visible and shows content, and
+// carries every token of the look.
+const doc = readFileSync(new URL("../../../docs/components.md", import.meta.url), "utf8");
+const listed = doc.slice(doc.indexOf("## The components"), doc.indexOf("### Features that are not separate components"));
+const documented = [...new Set([...listed.matchAll(/^\| ([A-Z]\w+) \|/gm)].map(([, name]) => name).filter((name) => name !== "Component"))];
 const looks = [defaultLook, focusedLook, notebookLook];
-const devices = ["desktop", "tablet"] as const;
+// An empty tray draws nothing. Its card and a mounted preview are still required; its content and size are not.
+const drawsNothing = new Set(["AttachmentTray/empty"]);
+const devices = { desktop: 1440, tablet: 800 } as const;
+
+test("the documented list is the 39 skeletons", () => expect(documented).toHaveLength(39));
+
+async function declaredStates(id: string) {
+  const { meta } = await import(`../../src/registry/${id}/meta.ts`) as { meta: { galleryStates: readonly { id: string }[] } };
+  return meta.galleryStates.map((state) => state.id);
+}
+
+type Problem = string;
+
+async function problems(page: Page, expected: Map<string, string[]>, look: (typeof looks)[number], mode: "light" | "dark", device: keyof typeof devices): Promise<Problem[]> {
+  const signature = [look.id, mode, device, look.density, String(look.text_size)].join("|");
+  return page.locator("[data-gallery-root]").evaluate((gallery, wanted) => {
+    const found: string[] = [];
+    const cards = [...gallery.querySelectorAll<HTMLElement>("article[data-skeleton]")];
+    const seen = new Map<string, number>();
+    for (const card of cards) {
+      const key = `${card.dataset.skeleton}/${card.dataset.galleryState}`;
+      seen.set(key, (seen.get(key) ?? 0) + 1);
+    }
+    for (const [skeleton, states] of wanted.expected) {
+      for (const state of states) {
+        const key = `${skeleton}/${state}`;
+        if (seen.get(key) !== 1) { found.push(`${key}: ${seen.get(key) ?? 0} cards, expected 1`); continue; }
+        const frame = gallery.querySelector<HTMLIFrameElement>(`article[data-skeleton="${skeleton}"][data-gallery-state="${state}"] iframe`);
+        const html = frame?.contentDocument?.documentElement;
+        const root = frame?.contentDocument?.getElementById("root");
+        const why: string[] = [];
+        if (!frame) why.push("no preview frame");
+        else {
+          if (html?.dataset.previewMounted !== wanted.signature) why.push(`mounted as ${html?.dataset.previewMounted ?? "nothing"}`);
+          if (frame.width !== String(wanted.width)) why.push(`frame width ${frame.width}`);
+          if (!wanted.drawsNothing.includes(key)) {
+            if (!frame.checkVisibility() || frame.getBoundingClientRect().height < 2) why.push("not visible");
+            if (!root?.childElementCount || root.getBoundingClientRect().height < 1) why.push("no content");
+          }
+          if (root?.querySelector("[role='alert']")?.textContent?.includes("failed")) why.push("preview failed");
+          const style = html ? getComputedStyle(html) : undefined;
+          const wrong = Object.entries(wanted.tokens).filter(([name, value]) => style?.getPropertyValue(`--${name}`).trim() !== value).map(([name]) => name);
+          if (wrong.length) why.push(`tokens differ: ${wrong.slice(0, 4).join(", ")}`);
+        }
+        if (why.length) found.push(`${key}: ${why.join("; ")}`);
+      }
+    }
+    for (const key of seen.keys()) if (!wanted.expected.some(([skeleton, states]) => states.some((state) => key === `${skeleton}/${state}`))) found.push(`${key}: not documented`);
+    return found;
+  }, { expected: [...expected], signature, width: devices[device], drawsNothing: [...drawsNothing], tokens: look[mode] as Record<string, string> });
+}
 
 for (const look of looks) {
-  for (const device of devices) {
-    test(`all ${SKELETONS} skeletons render in the ${look.id} look on ${device}`, async ({ page }) => {
+  for (const device of Object.keys(devices) as (keyof typeof devices)[]) {
+    test(`all ${documented.length} skeletons mount in the ${look.id} look on ${device}, light and dark`, async ({ page }) => {
       test.setTimeout(180_000);
+      // A frame that fails to load its modules stays empty for good, so what failed is recorded, not guessed at.
+      const failed: string[] = [];
+      page.on("requestfailed", (request) => failed.push(`${request.failure()?.errorText} ${new URL(request.url()).pathname}`));
+      page.on("response", (response) => { if (response.status() >= 400) failed.push(`HTTP ${response.status()} ${new URL(response.url()).pathname}`); });
+      const expected = new Map(await Promise.all(documented.map(async (id) => [id, await declaredStates(id)] as const)));
       await page.goto("/");
-      await selectGallerySettings(page, { Look: look.id, "Screen size": device });
-      const cards = page.locator("article[data-skeleton]");
-      await expect(cards.first()).toBeVisible();
-      const skeletons = await cards.evaluateAll((nodes) => [...new Set(nodes.map((node) => node.getAttribute("data-skeleton")))]);
-      expect(skeletons, "the registry should expose exactly the documented skeletons").toHaveLength(SKELETONS);
-
-      // A preview is done when its own document carries this look and device, shows content, and did not fail.
-      const unfinished = () => page.locator("iframe.gallery-preview-frame").evaluateAll((frames, expected) => (frames as HTMLIFrameElement[]).flatMap((frame) => {
-        const document = frame.contentDocument;
-        const html = document?.documentElement;
-        const root = document?.getElementById("root");
-        const problems: string[] = [];
-        if (html?.dataset.look !== expected.look) problems.push("look");
-        if (html?.dataset.deviceClass !== expected.device) problems.push("device");
-        if (html && getComputedStyle(html).getPropertyValue("--background").trim() !== expected.background) problems.push("background token");
-        if (!root?.childElementCount) problems.push("empty");
-        if (root?.querySelector("[role='alert']")?.textContent?.includes("preview failed")) problems.push("failed");
-        if (frame.width !== String(expected.device === "desktop" ? 1440 : 800)) problems.push("width");
-        return problems.length ? [`${frame.title}: ${problems.join(", ")}`] : [];
-      }), { look: look.id, device, background: look.light.background });
-      await expect.poll(unfinished, { timeout: 150_000, intervals: [500, 1000, 2000] }).toEqual([]);
-      expect(await page.locator("iframe.gallery-preview-frame").count()).toBeGreaterThanOrEqual(SKELETONS);
+      await expect(page.locator("article[data-skeleton]").first()).toBeVisible();
+      for (const mode of ["light", "dark"] as const) {
+        await selectGallerySettings(page, { Look: look.id, "Screen size": device, Mode: mode, Density: look.density, "Text size": String(look.text_size) });
+        let last: Problem[] = [];
+        // Mounting takes seconds, not minutes: a longer wait would only hide a frame that never will.
+        try {
+          await expect.poll(async () => (last = await problems(page, expected, look, mode, device)).length, { timeout: 60_000, intervals: [250, 500, 1000] }).toBe(0);
+        } catch {
+          const requests = failed.filter((entry) => !entry.startsWith("net::ERR_ABORTED"));
+          throw new Error(`${last.length} previews not right in ${look.id}/${device}/${mode}:\n${last.slice(0, 12).join("\n")}\nfailed requests: ${requests.slice(0, 6).join(" | ") || "none"}`);
+        }
+      }
+      expect(failed.filter((entry) => !entry.startsWith("net::ERR_ABORTED")), "requests that failed while the gallery loaded").toEqual([]);
     });
   }
 }

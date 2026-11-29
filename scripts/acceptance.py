@@ -409,7 +409,7 @@ def check_events(stack: Stack, values: dict[str, str], web: str):
     try:
         stored, found = events.wait_for_events(
             client, project, run["sessionId"], conversation_id=run["conversationId"],
-            completed_reply=run["completedReply"], typed=TYPED,
+            completed_reply=run["completedReply"], typed=TYPED + run.get("shown", []),
         )  # fmt: skip
     except Exception as error:  # the event store, its API or the network
         return (

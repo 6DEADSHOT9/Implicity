@@ -1,25 +1,26 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { expect, test } from "@playwright/test";
 
-// Stage 1 check 4 (docs/stage-1-spec.md): behaviour events appear in PostHog with no message content (rule 2:
-// no message text, file names or which keys were pressed). This uses the stack's own PostHog, not a stand-in.
-const posthog = process.env.ACCEPTANCE_POSTHOG_URL!;
-const project = process.env.ACCEPTANCE_POSTHOG_PROJECT!;
-const key = process.env.ACCEPTANCE_POSTHOG_KEY!;
+// Stage 1 check 4 (docs/stage-1-spec.md): behaviour events reach the event store with no message content (rule 2).
+// This drives a real chat in a real browser and records which session and chat it was; the acceptance runner then
+// reads that session's stored events back and checks them against the event contract (scripts/acceptance.py).
+// What it exercises: typed text, the keys pressed while typing, the send, and the answer or its failure. Stage 1
+// chat has attachments off, so no file name reaches the composer here; file-name and key stripping are covered
+// by the capture tests, and the file-enabled Composer fixture exercises a real attachment.
+const runFile = process.env.ACCEPTANCE_RUN_FILE!;
+const typed = process.env.ACCEPTANCE_TYPED ?? "zebra-quartz-7741";
 
-// Words nobody types by accident, so finding one in an event proves what was typed got through. Ids are hex, so no digits alone.
-const typed = "zebra-quartz-7741";
-
-// PostHog's browser SDK drops events from a browser that looks automated, so this one must not.
+// The browser SDK drops events from a browser that looks automated, so this one must not.
 test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
 test.beforeEach(({ context }) => context.addInitScript(() => {
   Object.defineProperty(navigator, "webdriver", { get: () => false });
   Object.defineProperty(navigator, "userAgentData", { get: () => undefined });
 }));
 
-test("a real chat sends closed events to the stack's PostHog and none holds what was typed", async ({ page, request }) => {
+test("a real chat sends its events from a known session and chat", async ({ page }) => {
   test.setTimeout(240_000);
-  expect(posthog && project && key, "ACCEPTANCE_POSTHOG_URL, _PROJECT and _KEY name the stack's PostHog").toBeTruthy();
-  const since = new Date(Date.now() - 60_000).toISOString().slice(0, 19).replace("T", " ");
+  expect(runFile, "ACCEPTANCE_RUN_FILE says where to record the run").toBeTruthy();
 
   // The page lists the chats, then opens the first. A new chat started before that would be replaced by the late answer.
   const listed = new Promise<{ json(): Promise<unknown[]> }>((resolve) => page.on("response", (response) => {
@@ -37,9 +38,7 @@ test("a real chat sends closed events to the stack's PostHog and none holds what
   // An empty message list has no height, so it counts as there, not as visible.
   if (existing) await expect(page.getByRole("list", { name: "Conversation messages" })).toBeAttached();
   // The page swaps in the new chat, and a fresh composer, when the server answers; anything typed before then is lost.
-  const created = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/conversations");
   await sidebarNewChat.click();
-  const conversationId = ((await (await created).json()) as { id: string }).id;
   await expect(page.getByRole("region", { name: "Chats" }).getByRole("listitem")).toHaveCount(existing + 1);
 
   const input = page.getByRole("textbox", { name: "Message" });
@@ -47,35 +46,16 @@ test("a real chat sends closed events to the stack's PostHog and none holds what
   await expect(input).toHaveValue(`Remember ${typed}`);
   const chatRequest = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/chat");
   await page.getByRole("button", { name: "Submit" }).click();
-  await chatRequest;
-  // The turn ends with an answer, or with an error when Hermes is signed out; events are sent either way.
-  const reply = page.getByRole("article", { name: "Message" }).or(page.getByRole("alert"));
-  await expect(reply.first()).toBeVisible({ timeout: 120_000 });
-  const shown = await page.getByRole("article", { name: "Message" }).allInnerTexts();
+  const sent = (await chatRequest).postDataJSON() as { id: string; session_id: string };
 
-  type Captured = { event: string; properties: Record<string, unknown> };
-  let events: Captured[] = [];
-  const sentAt = Date.now();
-  await expect.poll(async () => {
-    const response = await request.post(`${posthog}/api/projects/${project}/query/`, {
-      headers: { Authorization: `Bearer ${key}` },
-      data: { query: { kind: "HogQLQuery", query: `SELECT event, properties FROM events WHERE timestamp >= toDateTime('${since}') AND ${Date.now()} > 0 ORDER BY timestamp LIMIT 10000` } },
-    });
-    expect(response.ok(), await response.text()).toBe(true);
-    const { results } = await response.json() as { results: [string, string | Record<string, unknown>][] };
-    events = results.map(([event, properties]) => ({ event, properties: typeof properties === "string" ? JSON.parse(properties) : properties }));
-    // The events of this chat, found by its id, so older events in PostHog cannot stand in for them.
-    return ["conversation_started", "message_sent"].every((name) => events.some((entry) => entry.event === name && entry.properties.conversation_id === conversationId));
-  }, { timeout: 150_000, intervals: [2000, 5000] }).toBe(true);
+  // The turn ends with an answer, or with an error when Hermes cannot answer. Wait for it to end, not just to begin.
+  const answer = page.getByRole("article", { name: "Message" });
+  await expect(answer.or(page.getByRole("alert")).first()).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0, { timeout: 120_000 });
+  await expect(page.getByRole("button", { name: "Submit" })).toBeVisible();
+  const completedReply = (await page.getByRole("alert").count()) === 0 && (await answer.count()) > 0;
+  const shown = (await answer.allInnerTexts()).filter((text) => text.trim().length > 3);
 
-  console.log(`This chat's events took ${((Date.now() - sentAt) / 1000).toFixed(1)}s to reach PostHog's query API`);
-  console.log(`PostHog holds ${events.length} events: ${[...new Set(events.map((entry) => entry.event))].join(", ")}`);
-  const everything = JSON.stringify(events);
-  for (const secret of [typed, "zebra", "quartz", ...shown.filter((text) => text.length > 3)]) {
-    expect(everything, `an event holds "${secret}"`).not.toContain(secret);
-  }
-  // Only Implicity's own closed events are sent: no autocapture, page views or recordings.
-  expect(events.map((entry) => entry.event).filter((name) => !/^[a-z]+(_[a-z]+)*$/.test(name))).toEqual([]);
-  const sent = events.find((entry) => entry.event === "message_sent")!;
-  expect(sent.properties).toMatchObject({ length_bucket: expect.any(String), attachment_count: 0 });
+  mkdirSync(dirname(runFile), { recursive: true });
+  writeFileSync(runFile, JSON.stringify({ conversationId: sent.id, sessionId: sent.session_id, completedReply, shown }));
 });

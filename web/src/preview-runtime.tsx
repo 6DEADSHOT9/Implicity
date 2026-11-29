@@ -112,6 +112,8 @@ export function mountPreview(loadEntry: (id: string) => Promise<SkeletonEntry | 
   };
   const onMounted = (version: number) => {
     mounted = true;
+    // Observable proof that this preview mounted with these settings, for the gallery's tests.
+    if (config) document.documentElement.dataset.previewMounted = [config.look, config.mode, config.deviceClass, config.density, config.textSize].join("|");
     getComputedStyle(previewRoot).fontFamily;
     previewRoot.getBoundingClientRect();
     void document.fonts.ready.then(() => {
@@ -138,6 +140,7 @@ export function mountPreview(loadEntry: (id: string) => Promise<SkeletonEntry | 
     mounted = false;
     fontsLoaded = false;
     previousHeight = -1;
+    delete document.documentElement.dataset.previewMounted;
     document.documentElement.style.cssText = styles;
     Object.assign(document.documentElement.dataset, {
       texture, look: config.look, mode: config.mode, density: config.density,
