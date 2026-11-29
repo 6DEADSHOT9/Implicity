@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import validateEvent from "../../src/contracts/event-validator.js";
@@ -82,7 +83,7 @@ function expectOnlyAllowed(properties: Record<string, unknown>, name: string, ow
 const turnKeys = (extra: string[] = []) => ({ typing, reading: ["furthest_point", "scroll_backs", "time_before_next_action", "time_on_answer"], pointer: ["distance_travelled", "hesitations", "misses_on_small_targets"], ...Object.fromEntries(extra.map((key) => [key, []])) });
 const sessionKeys = { typing, duration: [], active_time: [], turns: [], kinds: [], local_hour_bucket: [], day_type: [] };
 
-async function stubChat(page: Page, answer: string) {
+async function stubConversations(page: Page) {
   await page.route("**/api/conversations", (route) => route.fulfill({ json: [
     { id: first, title: "First conversation" }, { id: second, title: "Second conversation" },
   ] }));
@@ -91,6 +92,10 @@ async function stubChat(page: Page, answer: string) {
     return route.fulfill({ json: { id, title: id === first ? "First conversation" : "Second conversation", messages: [] } });
   });
   await page.route("**/api/quota", (route) => route.fulfill({ json: { state: "unknown", windows: [], resets_at: null } }));
+}
+
+async function stubChat(page: Page, answer: string) {
+  await stubConversations(page);
   await page.route("**/api/chat", (route) => route.fulfill({
     status: 200, headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" },
     body: [
@@ -201,3 +206,47 @@ for (const wrapper of ["inline", "contents"]) test(`an ${wrapper} wrapper with o
   expect(result.time_on_answer).toBeGreaterThanOrEqual(4);
 });
 
+test("a stopped partial answer never ends its turn: a key or press waits, and the next message sends it once with nothing read", async ({ context, page }) => {
+  const events = await watchEvents(context);
+  await page.clock.install();
+  await stubConversations(page);
+  // A stream that sends some text and then stays open until the person stops it.
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" });
+    response.write([{ type: "start", messageId: "assistant" }, { type: "text-start", id: "text" }, { type: "text-delta", id: "text", delta: "Partial answer" }]
+      .map((part) => `data: ${JSON.stringify(part)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Test stream server did not start");
+    await page.route("**/api/chat", (route) => route.continue({ url: `http://127.0.0.1:${address.port}/api/chat` }));
+    await page.goto("/chat.html");
+    await page.getByRole("textbox", { name: "Message" }).fill("Start the stream");
+    await page.getByRole("button", { name: "Submit" }).click();
+    await expect(page.getByText("Partial answer")).toBeVisible();
+    await page.getByRole("button", { name: "Stop" }).click();
+    await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0);
+    await expect(page.getByText("Partial answer")).toBeVisible();
+    await expect.poll(() => named(events, "generation_stopped")).toHaveLength(1);
+
+    await page.clock.fastForward(1200);
+    await page.keyboard.press("Shift");
+    await page.mouse.click(300, 300);
+    await page.clock.fastForward(5000);
+    expect(named(events, "answer_shown")).toEqual([]);
+    expect(named(events, "turn_summary")).toEqual([]);
+
+    await page.getByRole("textbox", { name: "Message" }).fill("Another one");
+    await page.getByRole("button", { name: "Submit" }).click();
+    await expect.poll(() => named(events, "turn_summary")).toHaveLength(1);
+    expect(named(events, "turn_summary")[0].properties).toMatchObject({ reading: { time_on_answer: null, furthest_point: 0, scroll_backs: 0, time_before_next_action: null } });
+
+    await page.clock.fastForward("31:00");
+    await expect.poll(() => named(events, "session_summary")).toHaveLength(1);
+    expect(named(events, "turn_summary")).toHaveLength(2);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});

@@ -250,7 +250,7 @@ export function watchSignals(holder: SessionHolder, emitTurn: (turn: TurnEnd, at
         commit((summary) => { started = showAnswer(summary, at); });
         // A regenerated answer before any action belongs to the same turn: reading carries on with whichever answer is on screen.
         if (started || reading) {
-          if (!started) { accrue(at); watched?.observer?.disconnect(); watched?.resize?.disconnect(); }
+          if (!started) { accrue(at); watched?.observer?.disconnect(); watched?.resize?.disconnect(); watched = undefined; }
           reading = true;
           watchAnswer();
         }

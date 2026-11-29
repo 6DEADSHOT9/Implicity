@@ -801,6 +801,40 @@ describe("a regenerated answer", () => {
     expect(summaries[0].reading).toMatchObject({ time_before_next_action: 1 });
   });
 
+  it("with no answer element keeps only the original answer's dwell", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    wait(1000);
+    answerElement().remove();
+    press("Regenerate");
+    press("Answer");
+    wait(3000);
+    press("Send");
+    const summaries = named(await sent(), "turn_summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].reading).toMatchObject({ time_on_answer: 1, time_before_next_action: 4 });
+  });
+
+  it("on screen adds its dwell to the original answer's, in the same turn", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    wait(1000);
+    const second = answerElement().cloneNode(true) as Element;
+    answerElement().replaceWith(second);
+    layout(0);
+    press("Regenerate");
+    press("Answer");
+    wait(2000);
+    press("Send");
+    const summaries = named(await sent(), "turn_summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].reading).toMatchObject({ time_on_answer: 3, time_before_next_action: 3 });
+  });
+
   it("before any action reads whichever answer is on screen, in one summary", async () => {
     mount();
     press("Send");
