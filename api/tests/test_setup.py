@@ -953,7 +953,7 @@ def test_setup_names_the_sign_in_for_the_configured_provider():
 def test_setting_the_provider_clears_the_endpoint_so_unsetting_it_after_is_fine(
     fake_hermes,
 ):
-    # Hermes itself drops model.base_url when the provider changes; the later unset has nothing to do.
+    # Hermes drops model.base_url itself when the provider changes; the unset has nothing to do.
     assert "base_url" in fake_hermes.config["model"]
     assert setup._configure_hermes() == "openai-codex"
     assert fake_hermes.config["model"] == {"provider": "openai-codex"}
