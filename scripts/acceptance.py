@@ -542,8 +542,10 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
         )
         if keep or any(status == HUMAN for status, _ in results.values()):
             print(
-                "The stack is left running, for the sign-in. When you are done with it, run\n"
-                f"cd {clone} && make down\nand delete the clone."
+                "The stack is left running, for the sign-in. `make down` in that directory stops it\n"
+                "and keeps its data. To remove it all, run\n"
+                f"cd {clone} && docker compose down --volumes --remove-orphans\n"
+                "and then delete the directory."
             )
         else:
             outcome = stack.teardown()

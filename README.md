@@ -33,62 +33,77 @@ Stage 1, foundation: the chat, the component gallery, behaviour capture and the 
   (see `.node-version`). `make install` fetches the pinned Python, pnpm and browser.
 - **A Codex subscription:** every model call goes through Hermes, which signs in to it. Only you can
   do that sign-in.
-- **Free ports on this machine:** 5173 (app), 18000 (PostHog) and 18642 (Hermes); change them in `.env`
-  (`WEB_PORT`, `POSTHOG_PORT`, `HERMES_PORT`). `make acceptance` also needs 5322 and 5324, the engine demo's.
+- **Free ports on this machine:** 5173 (app), 18000 (the event store) and 18642 (Hermes); change them in
+  `.env` (`WEB_PORT`, `POSTHOG_PORT`, `HERMES_PORT`).
 
 ## Setup
 
-From a fresh clone:
+One path, from a fresh clone. `make setup` is safe to run again at any point, and each run ends with one
+line, `setup-status: ...`, that says where it stopped.
 
-1. `make setup`. It checks the memory, installs the workspaces, creates `.env` with generated
-   secrets, starts the whole stack with Docker Compose, applies the migrations, registers Implicity's
-   tool server with Hermes and checks the sign-ins. The first start pulls the images and lets
-   PostHog build its databases, which took 25 minutes on a machine that already had the images. It is safe to re-run.
-2. It stops at PostHog's one-time setup and prints its address (`http://127.0.0.1:18000`). Create your
-   account there, create a personal API key with the scopes printed, put it in `.env` as
-   `POSTHOG_PERSONAL_API_KEY`, and run `make setup` again.
-3. It then stops until Hermes is signed in to Codex. Run
-   `docker compose exec hermes hermes auth add openai-codex --type oauth`, finish the sign-in, and run
-   `make setup` once more. It ends with `Hermes Codex sign-in: present`.
+1. `make setup`. It checks the memory, installs the workspaces, creates `.env` with generated secrets,
+   starts the whole stack with Docker Compose, applies the migrations, sets Hermes to the model in
+   `deploy/hermes/model.json` and registers Implicity's tool server with it, then checks the event store.
+   The first start pulls the images and lets the event store build its databases, which took 25 minutes on
+   a machine that already had the images. It stops with `setup-status: event-store-key-needed`.
+2. Open the event store at `http://127.0.0.1:18000`, create your account, create a personal API key with the
+   scopes setup printed, put it in `.env` as `POSTHOG_PERSONAL_API_KEY`, and run `make setup` again. Setup
+   reuses the sole project on a new account, or the project named by `POSTHOG_PROJECT_NAME`, and stores its
+   project key in `VITE_POSTHOG_API_KEY` for the app. It stops with `setup-status: sign-in-needed`.
+3. Sign Hermes in to the Codex subscription. Only you can do this; setup already pointed Hermes at it.
+   Paste this as it is, finish the sign-in in the browser, and run `make setup` once more:
+
+   ```sh
+   docker compose exec hermes hermes auth add openai-codex --type oauth
+   ```
+
+   It ends with `setup-status: complete`.
 4. Open <http://localhost:5173/chat.html> for the chat and <http://localhost:5173/> for the component
-   gallery. `make down` stops the stack and keeps its data.
+   gallery. `make down` stops the stack and keeps its data (Hermes's sign-in lives in a volume).
 
-`make acceptance` checks that all of this works. It clones the repository fresh, runs the steps above
-(creating the PostHog key itself) in its own Compose project on free ports, and runs the five checks
-of the Stage 1 spec:
+Whether these manual steps satisfy "one command brings the whole system up" is an open question for the
+owner; `make acceptance` reports its pass at the end of step 3's repeat run.
+
+Setup stops with exit code 2 at both stopping points, so read the `setup-status` line, not the code. The
+event store page opens only in an interactive terminal; set `IMPLICITY_SETUP_NO_BROWSER=1` to keep it
+closed (also suppressed when `CI` is `1`, `true` or `yes`, case-insensitive).
+
+## Acceptance
+
+`make acceptance` clones the repository fresh into a temporary directory, brings up its own Compose project on
+free ports (it uses only that project and removes only what it made), and runs the five Stage 1 checks. Run
+it on a quiet machine. It creates the event store's account and key itself, as you do in step 2, and adds
+exactly one personal key to that new stack.
 
 | Check | How it is proved |
 | --- | --- |
-| One command brings the whole system up | `make setup` on the fresh clone leaves every service healthy; a second run changes nothing |
-| A chat works through Hermes on Codex | a real turn, then a turn where the model calls the Render tool |
-| The gallery shows all 39 skeletons in three looks, on desktop and tablet | Playwright, six runs of the gallery |
-| Behaviour events reach PostHog with no message content | a real chat in a browser, then the stack's own PostHog queried for typed text, a file name and the answer |
-| The engine demo adapts one setting from canned counts, with Undo | Playwright drives the real demo |
+| 1. One command brings the whole system up | `make setup` stops at each point it names, every service is healthy after every run, and a repeat run changes nothing (containers, `.env`, Hermes's model and tool server, migrations) |
+| 2. A chat works through Hermes on Codex | Hermes is set to the configured provider and signed in to it; a real turn completes; a second turn calls Catalogue and then Render, and the stored answer carries Render's spec id |
+| 3. The gallery shows all 39 skeletons in three looks, on desktop and tablet | every skeleton listed in `docs/components.md` and every state it declares has one card with a mounted, visible preview carrying the look's tokens, in light and dark |
+| 4. Behaviour events reach the event store with no message content | a real chat in a browser; that session's stored events are read back and each must be a contract event with exactly the contract's fields, none may hold what was typed or answered, and the chat's own events must all be there |
+| 5. The engine demo adapts one dimension from canned counts, with Undo | Playwright drives the real demo: the dimension changes, Undo restores it, and it stays restored after a reload |
 
-The second check needs you: until Hermes is signed in to Codex it reports `NEEDS A PERSON` and the exact
-command to run, leaves the stack up, and exits with 3. After you sign in, `make acceptance-stack` runs
-checks 2 to 5 against that stack.
+Check 4 types text and keys and reads an answer or its failure. Stage 1 chat has attachments off, so no file
+name reaches it; file-name and key stripping are covered by the capture tests, and the file-enabled Composer
+fixture exercises a real attachment.
+
+Check 2 needs you. Until Hermes is signed in it reports `NEEDS A PERSON` and prints a command to paste, and
+leaves the stack running. Then run `make acceptance-stack` in the printed directory for checks 2 to 5.
+The script exits 0 when every check passed, 1 when one failed and 3 when nothing failed but a check needs a
+person; `make` shows 3 as `Error 3` and exits 2 itself.
+
+Stopping a stack that acceptance left running: `make down` stops it and keeps its data. To remove it
+completely, run `docker compose down --volumes --remove-orphans` in the same directory, then delete the
+directory. A run that needed no one removes its own project and clone when it finishes.
+
+`make acceptance-stack` on your own stack runs checks 2 to 5 there. Check 4 needs a key that can query
+stored events, which this README does not create for you: put one in `.env` as `ACCEPTANCE_QUERY_KEY`, or the
+check reports `NEEDS A PERSON`.
 
 ## Development
 
-Run `make setup` to check the machine, generate missing local secrets, and start
-the development stack. On first run, create your PostHog account at the printed
-local URL, then create a personal API key with `project:read`, `project:write`,
-`endpoint:read`, `endpoint:write`, `insight_variable:read` and
-`insight_variable:write` scopes.
-Put it in `.env` as
-`POSTHOG_PERSONAL_API_KEY` and run `make setup` again. Setup reuses the sole
-project on a new account, or the project named by `POSTHOG_PROJECT_NAME`, and
-stores its project key in `VITE_POSTHOG_API_KEY` for the app. If Hermes reports
-`openai-codex: logged out`, run
-`hermes auth add openai-codex` inside its container, finish sign-in and rerun
-setup.
-The gallery capture is disabled by default. To send gallery events to a
-throwaway PostHog project, set `VITE_GALLERY_CAPTURE_ENABLED=true` and
-`VITE_POSTHOG_HOST=http://127.0.0.1:18000` in the repository-root `.env`.
-The PostHog page opens only in an interactive terminal; set
-`IMPLICITY_SETUP_NO_BROWSER=1` to keep it closed (also suppressed when `CI` is
-`1`, `true` or `yes`, case-insensitive).
+The gallery capture is disabled by default. To send gallery events to a throwaway event store project, set
+`VITE_GALLERY_CAPTURE_ENABLED=true` and `VITE_POSTHOG_HOST=http://127.0.0.1:18000` in the repository-root `.env`.
 
 Install the pinned workspaces with `make install`; run `make lint` and `make test`.
 The TypeScript workspace uses the Node.js version in `.node-version` and npm;
@@ -103,18 +118,16 @@ with `make up-development` or `make up-production`; each command waits up to
 project is named `implicity-6deadshot9-local`.
 
 Run `make compose-smoke` to check image pins and required secrets, prove Compose
-rejects an unhealthy service, send a synthetic Event through PostHog capture to
+rejects an unhealthy service, send a synthetic Event through the event store's capture to
 the query API, and verify ZooKeeper data survives `make down`/`make up-development`.
 The smoke command uses and removes an isolated Compose project.
 
-Hermes keeps its configuration in a named volume. After the first start, run
-`docker compose exec hermes hermes setup` to configure it, then complete Codex
-subscription sign-in yourself inside the container. Keep that volume to retain the
-sign-in. Both API services run the T14 FastAPI app; development mounts `api/src`
-with Uvicorn reload enabled. For chat, put the Hermes API key in `.env`, start the
-development profile with `make up-development`, apply the app migrations with
-`docker compose --profile development exec api-development uv run --locked alembic -c api/alembic.ini upgrade head`,
-then open `http://localhost:5173/chat.html`. Vite proxies `/api` and `/consent` to the API container.
+Hermes keeps its configuration in a named volume; keep that volume to retain the sign-in. Both API
+services run the T14 FastAPI app; development mounts `api/src` with Uvicorn reload enabled. Vite proxies
+`/api` and `/consent` to the API container.
+
+The engine demo runs on its own with `pnpm --filter @implicity/engine-demo dev`, on ports 5322 (its host) and
+5324 (the page).
 
 Access: the app is open from the machine itself, and any other device must send the
 passcode from `IMPLICITY_PASSCODE` in `.env` (generated by `make setup`) as the password

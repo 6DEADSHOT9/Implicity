@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
-// Stage 1 check 5 (docs/stage-1-spec.md): the engine's demo app adapts one toy setting from canned counts, with a working Undo.
+// Stage 1 check 5 (docs/stage-1-spec.md): the engine's demo app adapts one toy dimension from canned counts, with a working Undo.
 // This drives the real demo: the Python host runs the real engine over canned counts, and the real React package shows the notice.
 // Undo is permanent, so every run starts the demo afresh: a second run on the same host would find nothing left to adapt.
 let demo: ChildProcess;
@@ -37,7 +37,7 @@ test.afterEach(async () => {
   }
 });
 
-test("the demo adapts its toy setting from canned counts and Undo restores it", async ({ page }) => {
+test("the demo adapts its toy dimension from canned counts and Undo restores it", async ({ page }) => {
   await page.goto(url);
   const setting = page.getByText("Long answers:").locator("strong");
   await expect(setting).toHaveText("folded");
