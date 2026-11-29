@@ -33,9 +33,15 @@ PASS, FAIL, HUMAN = "PASS", "FAIL", "NEEDS A PERSON"
 PROJECT_LABEL = "com.docker.compose.project"
 WORKDIR_LABEL = "com.docker.compose.project.working_dir"
 RENDER, CATALOGUE = "mcp__implicity__render", "mcp__implicity__catalogue"
+# Nothing yet tells the model what a message spec looks like (docs/contracts.md, "Spec format"): live, left to
+# guess it invented a shape and Render rightly rejected it. So the prompt gives the shape, and the check proves
+# the path: Hermes, the tool server, validation, storage, and the id attached to the saved answer.
 RENDER_PROMPT = (
-    "Call the catalogue tool, then call the render tool once with a message spec "
-    "holding a single Card whose props follow the catalogue. Then say done."
+    "Call the catalogue tool first. Then call the render tool once, with message_spec set to exactly this JSON, "
+    "using the catalogue's registry_version for the number: "
+    '{"registry_version": 0, "root": "card", "elements": {"card": {"type": "Card", '
+    '"props": {"title": "Acceptance", "state": "default"}, "slots": {"content": []}}}}. '
+    "Then say done."
 )
 # Words nobody types by accident, so finding one in a stored event proves a leak.
 TYPED = ["zebra-quartz-7741"]
