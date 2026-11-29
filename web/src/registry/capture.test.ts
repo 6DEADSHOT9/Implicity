@@ -137,10 +137,22 @@ describe("validated capture", () => {
     const proposalId = "prop_123e4567-e89b-42d3-a456-426614174000";
     const decisionId = "dec_123e4567-e89b-42d3-a456-426614174000";
     const acceptedIds = { has: (type: string, id: string) => (type === "kind" && id === customKind) || (type === "proposal" && id === proposalId) || (type === "decision" && id === decisionId) };
-    const capture = createValidatedCapture({ context, registry, send: vi.fn(), ids: acceptedIds });
+    const send = vi.fn();
+    const capture = createValidatedCapture({ context, registry, send, ids: acceptedIds });
     const summary = { name: "session_summary", duration: 60, active_time: 30, turns: 1, kinds: ["coding", customKind, "kind_223e4567-e89b-42d3-a456-426614174000"], local_hour_bucket: "morning", day_type: "weekday", typing: { composing_time: 10, mean_key_gap: 1, key_gap_spread: 0, burst_count: 1, pause_count: 0, backspace_rate: 0 } } as const;
-    expect(capture(summary as never)).toBe(false);
-    expect(capture({ ...summary, kinds: ["coding", customKind] } as never)).toBe(true);
+    // A Kind this page does not know is left out of a summary; its measurements are kept.
+    expect(capture(summary as never)).toBe(true);
+    expect(send.mock.calls[0][0].kinds).toEqual(["coding", customKind]);
+    expect(capture({ ...summary, kinds: ["coding", customKind, "coding"] } as never)).toBe(true);
+    expect(send.mock.calls[1][0].kinds).toEqual(["coding", customKind]);
+    // The list itself is required: a missing, null or non-array one is rejected, not thrown on.
+    send.mockClear();
+    for (const kinds of [undefined, null, "coding", { length: 1 }, ["coding", 5]]) {
+      expect(capture({ ...summary, kinds } as never)).toBe(false);
+    }
+    const { kinds: _omitted, ...withoutKinds } = summary;
+    expect(capture(withoutKinds as never)).toBe(false);
+    expect(send).not.toHaveBeenCalled();
     expect(capture({ name: "proposal_shown", proposal_id: proposalId, proposal_type: "look" })).toBe(true);
     expect(capture({ name: "proposal_shown", proposal_id: "prop_223e4567-e89b-42d3-a456-426614174000", proposal_type: "look" })).toBe(false);
     expect(capture({ name: "change_shown", decision_id: decisionId })).toBe(true);

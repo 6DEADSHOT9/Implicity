@@ -5,6 +5,7 @@ import type { Event } from "../contracts/generated";
 import type { SkeletonEntry } from "./define-skeleton";
 import { deviceClass, SECONDS_DECIMAL_PLACES } from "./capture-rules";
 import { createSessionHolder, safeStore, watchSession, type SessionStamp } from "./capture-session";
+import { watchSignals } from "./capture-watch";
 
 type SharedField = "event_id" | "timestamp" | "contracts_version" | "session_id" | "conversation_id" | "kind" | "layout_version" | "registry_version" | "device_class" | "input_type";
 export type EventName = Event["name"];
@@ -53,21 +54,28 @@ export function createValidatedCapture({ context: contextSource, registry, send,
     inputType = inputStates.get(window) ?? { current: getInputType(window.matchMedia("(pointer: fine)").matches ? "fine" : window.matchMedia("(pointer: coarse)").matches ? "coarse" : "none") };
     if (!inputStates.has(window)) {
       inputStates.set(window, inputType);
-      window.addEventListener("pointerdown", (event) => { inputType.current = ["mouse", "touch", "pen"].includes(event.pointerType) ? event.pointerType as typeof inputType.current : "mouse"; }, { passive: true });
+      window.addEventListener("pointerdown", (event) => { inputType.current = ["mouse", "touch", "pen"].includes(event.pointerType) ? event.pointerType as typeof inputType.current : "mouse"; }, { passive: true, capture: true });
     }
   }
+  const known = (kind: string) => coreKinds.has(kind) || ids.has("kind", kind);
   return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
     if (isExcludedEvent(fields.name)) return false;
+    // A summary keeps its measurements when a Kind is not one this page knows (a late claim by another page): the Kind is left out.
+    // The list itself is required: only a well-formed one is filtered, and any other shape is left for validation to reject.
+    if (fields.name === "session_summary" && Array.isArray(fields.kinds) && fields.kinds.every((kind) => typeof kind === "string")) fields = { ...fields, kinds: [...new Set(fields.kinds.filter(known))] };
+    if (typeof stamp?.scope?.kind === "string" && !known(stamp.scope.kind)) stamp = { ...stamp, scope: { ...stamp.scope, kind: undefined } };
     const context = typeof contextSource === "function" ? contextSource() : contextSource;
-    const sessionEvent = fields.name === "session_started" || fields.name === "session_ended";
+    const sessionEvent = fields.name === "session_started" || fields.name === "session_ended" || fields.name === "session_summary";
+    // An event stamped with its own scope (a turn summary) belongs to that conversation, not the page's current one.
+    const own = stamp?.scope ?? (sessionEvent ? {} : context);
     const event = {
       ...roundSeconds(withoutSharedFields(fields)),
       event_id: crypto.randomUUID(),
       timestamp: new Date(stamp?.timestamp ?? Date.now()).toISOString(),
       contracts_version: 1,
       session_id: stamp?.session_id ?? context.session_id,
-      ...(!sessionEvent && context.conversation_id ? { conversation_id: context.conversation_id } : {}),
-      ...(!sessionEvent && context.kind ? { kind: context.kind } : {}),
+      ...(own.conversation_id ? { conversation_id: own.conversation_id } : {}),
+      ...(own.kind ? { kind: own.kind } : {}),
       layout_version: context.layout_version,
       registry_version: registry.version,
       device_class: typeof window !== "undefined" ? deviceClass(window.innerWidth) : "desktop",
@@ -137,10 +145,11 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
   /** What session events go through; a no-op whenever this provider is not mounted and active. */
   const captureRef = useRef<SessionCapture>(() => false);
   const liveRef = useRef<SessionCapture>(() => false);
+  const signalsRef = useRef<ReturnType<typeof watchSignals>>(undefined);
   const holder = useMemo(() => {
     if (!active && !sessionRequired) return;
     const tab = safeStore(() => sessionStorage);
-    if (!active) return createSessionHolder({ tab, shared: tab, lock: null, emit: (_event, _stamp, claim) => claim?.() ?? true });
+    if (!active) return createSessionHolder({ tab, shared: tab, lock: null, measure: false, emit: (_event, _stamp, claim) => claim?.() ?? true });
     return createSessionHolder({
       tab, shared: safeStore(() => localStorage), top: window.top === window,
       emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim),
@@ -160,6 +169,8 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       // One clock reading stamps the event and becomes the session's last event time.
       const at = Date.now();
       if (capture(event, producer, { session_id: holder.id, timestamp: at })) holder.recordEvent(at);
+      // A turn is measured whether or not its event was accepted. Only a Kind the wrapper knows is kept with it.
+      signalsRef.current?.onEvent(event.name, at, { ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind && (coreKinds.has(kind) || ids.has("kind", kind)) ? { kind } : {}) });
     };
   }, [holder, active, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
@@ -172,6 +183,16 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       captureRef.current = () => false;
     };
   }, [holder, sink]);
+  useEffect(() => {
+    // Not in a temporary chat, whether or not the provider stays active for it: nothing there is measured.
+    if (!holder || !active || temporary) return;
+    // After the session's own listeners, so an input is counted on the session it starts or rotates to.
+    const signals = watchSignals(holder, ({ fields, scope }, at) => {
+      if (liveRef.current({ name: "turn_summary", ...fields }, undefined, { session_id: holder.id, timestamp: at, scope })) holder.recordEvent(at);
+    });
+    signalsRef.current = signals;
+    return () => { signals.stop(); signalsRef.current = undefined; };
+  }, [holder, active, temporary, sink]);
   const sessionId = useMemo(() => {
     if (!holder) return requireBrowserSession;
     return () => {

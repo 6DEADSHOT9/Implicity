@@ -45,7 +45,8 @@ let ids: number;
 function page({ tab = memoryStore(), top = true, lock = grantedLock, store = shared, accepts = () => true }: { tab?: MemoryStore; top?: boolean; lock?: SessionLock | null; store?: SessionStore; accepts?: () => boolean } = {}) {
   const holder = createSessionHolder({
     tab, shared: store, top, page: {}, display: () => ({ mode: "dark", textScale: 4 }),
-    emit: (event, stamp, claim) => { if (!accepts() || (claim && !claim())) return false; sent.push({ ...event, ...stamp }); return true; },
+    // Summaries follow every end; summary-capture.test.tsx covers them, this file the lifecycle.
+    emit: (event, stamp, claim) => { if (event.name === "turn_summary" || event.name === "session_summary") return true; if (!accepts() || (claim && !claim())) return false; sent.push({ ...event, ...stamp }); return true; },
     newId: () => `00000000-0000-4000-8000-${String((ids += 1)).padStart(12, "0")}`,
     lock,
   });

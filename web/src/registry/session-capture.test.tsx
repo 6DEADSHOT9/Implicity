@@ -25,7 +25,8 @@ async function sent(): Promise<Sent[]> {
     await vi.dynamicImportSettled();
     for (let tick = 0; tick < 5; tick += 1) await Promise.resolve();
   });
-  return vi.mocked(posthog.capture).mock.calls.map(([name, properties, options]) => ({ name, ...(properties as Omit<Sent, "name">), sdkTimestamp: options?.timestamp }));
+  // Summaries follow every end; summary-capture.test.tsx covers them, this file the lifecycle.
+  return vi.mocked(posthog.capture).mock.calls.filter(([name]) => !name.endsWith("_summary")).map(([name, properties, options]) => ({ name, ...(properties as Omit<Sent, "name">), sdkTimestamp: options?.timestamp }));
 }
 
 /** No event may carry a session id after that id's session_ended. */

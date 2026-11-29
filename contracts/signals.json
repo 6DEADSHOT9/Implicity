@@ -1,0 +1,7 @@
+{
+  "typing": { "pause_seconds": 2, "burst_min_keystrokes": 3, "composing_gap_cap_seconds": 60 },
+  "reading": { "scroll_back_pixels": 80 },
+  "pointer": { "hesitation_seconds": 1, "rest_slop_pixels": 4, "small_target_pixels": 24, "miss_slop_pixels": 8 },
+  "session": { "active_gap_cap_seconds": 30 },
+  "decimal_places": { "seconds": 1, "key_gap_seconds": 3, "ratio": 3, "furthest_point": 2 }
+}
