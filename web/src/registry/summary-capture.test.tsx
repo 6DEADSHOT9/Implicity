@@ -14,11 +14,13 @@ const idle = actions.session_idle_milliseconds;
 type Sent = { name: string; session_id: string; input_type: string; timestamp: string; turns: number; kinds: string[]; typing: Record<string, number | null>; reading: Record<string, number | null>; pointer: Record<string, number> };
 
 function Probe() {
-  const { emit } = useCapture<"message_sent" | "answer_shown">();
+  const { emit } = useCapture<"message_sent" | "answer_shown" | "generation_stopped" | "answer_regenerated">();
   return <>
     <textarea data-signal="typing" aria-label="Message" />
     <button onClick={() => emit("message_sent", { length_bucket: "short", attachment_count: 0 })}>Send</button>
     <button onClick={() => emit("answer_shown", { length_bucket: "short", has_code: false, has_table: false, has_reasoning: false })}>Answer</button>
+    <button onClick={() => emit("generation_stopped", { seconds_since_answer: 0 })}>Stop</button>
+    <button onClick={() => emit("answer_regenerated", { seconds_since_answer: 0 })}>Regenerate</button>
     <div data-testid="scroller" style={{ overflowY: "auto" }}><div data-slot="answer-content">An answer</div></div>
   </>;
 }
@@ -726,14 +728,96 @@ describe("a session begun before summaries existed", () => {
     expect(turn).toMatchObject({ session_id: legacyId, typing: { composing_time: 0.1 }, reading: { time_before_next_action: 1 } });
   });
 
-  it("sends no summary at its end, which is an open owner question", async () => {
+  it("ends with session_ended and no session_summary, still sending the turn it was in", async () => {
     seedLegacy();
     mount();
     press("Send");
     act(() => { vi.advanceTimersByTime(idle); });
     const events = await sent();
     expect(named(events, "session_ended")).toHaveLength(1);
-    expect(events.filter(({ name }) => name.endsWith("_summary"))).toEqual([]);
+    expect(named(events, "session_summary")).toEqual([]);
+    expect(named(events, "turn_summary")).toHaveLength(1);
+  });
+});
+
+describe("a turn whose answer never finishes", () => {
+  const stopped = async () => named(await sent(), "turn_summary");
+  const nothingRead = { time_on_answer: null, furthest_point: 0, scroll_backs: 0, time_before_next_action: null };
+
+  it("is not ended by a key or a press, and goes out at the next message with its reading null", async () => {
+    mount();
+    insert();
+    press("Send");
+    press("Stop");
+    act(() => { window.dispatchEvent(new Event("keydown")); });
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    expect(await stopped()).toEqual([]);
+    press("Send");
+    const [summary, ...rest] = await stopped();
+    expect(rest).toEqual([]);
+    expect(summary.reading).toEqual(nothingRead);
+  });
+
+  it("goes out with the session's end, reading null, when the answer was stopped and nothing followed", async () => {
+    mount();
+    press("Send");
+    press("Stop");
+    act(() => { vi.advanceTimersByTime(idle); });
+    const events = await sent();
+    expect(named(events, "turn_summary").map(({ reading }) => reading)).toEqual([nothingRead]);
+    expect(named(events, "session_summary")).toHaveLength(1);
+  });
+});
+
+describe("a regenerated answer", () => {
+  it("after a stopped answer belongs to the same turn, whose reading covers the new answer", async () => {
+    mount();
+    press("Send");
+    press("Stop");
+    press("Regenerate");
+    layout(0);
+    press("Answer");
+    wait(2500);
+    act(() => { window.dispatchEvent(new Event("keydown")); });
+    const summaries = named(await sent(), "turn_summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].reading).toMatchObject({ time_on_answer: 2.5, time_before_next_action: 2.5 });
+  });
+
+  it("after a finished answer, sends no second summary", async () => {
+    mount();
+    press("Send");
+    layout(0);
+    press("Answer");
+    wait(1000);
+    act(() => { screen.getByRole("button", { name: "Regenerate" }).dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })); });
+    press("Regenerate");
+    press("Answer");
+    wait(3000);
+    act(() => { window.dispatchEvent(new Event("keydown")); });
+    act(() => { vi.advanceTimersByTime(idle); });
+    const summaries = named(await sent(), "turn_summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].reading).toMatchObject({ time_before_next_action: 1 });
+  });
+
+  it("before any action reads whichever answer is on screen, in one summary", async () => {
+    mount();
+    press("Send");
+    layout(900);
+    press("Answer");
+    wait(1000);
+    const first = answerElement();
+    const second = first.cloneNode(true) as Element;
+    first.replaceWith(second);
+    layout(0);
+    press("Regenerate");
+    press("Answer");
+    wait(2000);
+    press("Send");
+    const summaries = named(await sent(), "turn_summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].reading).toMatchObject({ time_on_answer: 2, time_before_next_action: 3 });
   });
 });
 

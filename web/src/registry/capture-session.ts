@@ -20,7 +20,7 @@ export type SessionStore = {
 export type SessionLock = (name: string, critical: () => void) => Promise<void> | void;
 
 /** A session's start fields and activity. Written only by the tab or frames that own the session. */
-type SessionRecord = SessionDisplay & { id: string; localHourBucket: LocalHourBucket; dayType?: "weekday" | "weekend"; lastActivity: number; lastEvent: number; /** The numbers behind this session's turn and session summaries. Absent when capture was off, and on a record from before they existed. */ summary?: Summary; /** A session that began before summaries existed: measured from its first use on, and sends no summary at its end (an open owner question). */ legacy?: boolean };
+type SessionRecord = SessionDisplay & { id: string; localHourBucket: LocalHourBucket; dayType?: "weekday" | "weekend"; lastActivity: number; lastEvent: number; /** The numbers behind this session's turn and session summaries. Absent when capture was off, and on a record from before they existed. */ summary?: Summary; /** A session that began before summaries existed: measured from its first use on, and sends no session summary at its end. */ legacy?: boolean };
 type TabRecord = { id: string; released: boolean; started: boolean };
 
 /** This tab's current session id, in sessionStorage: it survives a reload and goes away with the tab. */
@@ -224,8 +224,9 @@ export function createSessionHolder({ tab, shared, emit, now = () => Date.now(),
       retry = !emit({ name: "session_ended", mode: record.mode, text_scale: record.textScale, local_hour_bucket: record.localHourBucket }, stamp, claim);
       // The end was claimed, so its summaries go out exactly once: the unfinished turn, then the session's own.
       const settled = read(id);
-      if (!retry && settled?.summary && !settled.legacy) {
-        for (const { event, scope } of endSummaries(settled.summary, stamp.timestamp, { local_hour_bucket: record.localHourBucket, day_type: settled.dayType ?? "weekday" })) emit(event, { ...stamp, scope: scope ?? {} });
+      if (!retry && settled?.summary) {
+        // A session from before summaries has no start time or weekday, so it sends its last turn but no session summary.
+        for (const { event, scope } of endSummaries(settled.summary, stamp.timestamp, { local_hour_bucket: record.localHourBucket, day_type: settled.dayType ?? "weekday" })) if (!settled.legacy || event.name !== "session_summary") emit(event, { ...stamp, scope: scope ?? {} });
       }
     };
     const updateRetry = () => {
