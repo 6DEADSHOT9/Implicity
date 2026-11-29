@@ -28,7 +28,7 @@ Stage 1, foundation: the chat, the component gallery, behaviour capture and the 
 - **Docker:** Docker Engine 28.3.3 or newer (or a Docker Desktop that ships it): older engines
   let other hosts on the same network segment, or after a firewalld reload on Linux, reach ports
   published on `127.0.0.1`, which the passcode rule below relies on not happening. Docker must be
-  running, with room for about 10 GB of images.
+  running, with about 25 GB of disk for its images (22 GB measured).
 - **Tools on the host:** `git`, `make`, [uv](https://docs.astral.sh/uv/) 0.11.25 and Node.js 26.13.1
   (see `.node-version`). `make install` fetches the pinned Python, pnpm and browser.
 - **A Codex subscription:** every model call goes through Hermes, which signs in to it. Only you can
@@ -43,7 +43,7 @@ From a fresh clone:
 1. `make setup`. It checks the memory, installs the workspaces, creates `.env` with generated
    secrets, starts the whole stack with Docker Compose, applies the migrations, registers Implicity's
    tool server with Hermes and checks the sign-ins. The first start pulls the images and lets
-   PostHog build its databases, which can take 15 minutes or more. It is safe to re-run.
+   PostHog build its databases, which took 25 minutes on a machine that already had the images. It is safe to re-run.
 2. It stops at PostHog's one-time setup and prints its address (`http://127.0.0.1:18000`). Create your
    account there, create a personal API key with the scopes printed, put it in `.env` as
    `POSTHOG_PERSONAL_API_KEY`, and run `make setup` again.
