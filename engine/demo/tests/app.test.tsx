@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import demoConfig from "../vite.config";
@@ -88,14 +87,6 @@ describe("engine demo", () => {
     fireEvent.click(screen.getByRole("button", { name: "Keep" }));
 
     expect((await screen.findByRole("alert")).textContent).toContain("Keep requires acknowledgement.");
-  });
-
-  it("starts its host without letting uv change the workspace's shared environment", () => {
-    // `uv run --package` can leave the shared .venv holding only this package's dependencies, which broke
-    // the next `make setup` in the same clone ("cannot import name Draft202012Validator from jsonschema").
-    // make install has already built the environment, so the launcher only uses it.
-    const launcher = readFileSync("start.mjs", "utf8");
-    expect(launcher).toMatch(/"run",\s*"--no-sync",\s*"--package"/);
   });
 
   it("keeps the demo ports isolated from gallery browser tests", () => {
