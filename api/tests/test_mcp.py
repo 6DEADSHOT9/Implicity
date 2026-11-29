@@ -113,6 +113,11 @@ def contract_spec_schema():
 
 def test_render_advertises_the_message_spec_schema_from_the_contract(registry_file):
     spec, element = contract_spec_schema()
+    valid = {
+        "registry_version": 2,
+        "root": "card",
+        "elements": {"card": {"type": "Card", "props": {"title": "Hello"}}},
+    }
 
     async def check():
         async with Client(create_server(registry_file=registry_file)) as client:
@@ -121,6 +126,13 @@ def test_render_advertises_the_message_spec_schema_from_the_contract(registry_fi
             assert schema["required"] == ["message_spec"]
             assert schema["properties"]["message_spec"] == {"$ref": "#/$defs/Spec"}
             assert schema["$defs"] == {"Spec": spec, "SpecElement": element}
+            # The whole advertised schema, as a client sees it, judges full requests.
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+            assert validator.is_valid({"message_spec": valid})
+            assert not validator.is_valid(
+                {"message_spec": {"components": [{"type": "Card"}]}}
+            )
             description = tools["render"].description
             assert "catalogue" in description
             assert "registry_version" in description
@@ -128,17 +140,57 @@ def test_render_advertises_the_message_spec_schema_from_the_contract(registry_fi
     anyio.run(check)
 
 
-def test_render_input_schema_accepts_a_valid_spec_and_rejects_invented_shapes():
-    spec, element = contract_spec_schema()
-    schema = {"$ref": "#/$defs/Spec", "$defs": {"Spec": spec, "SpecElement": element}}
-    validator = Draft202012Validator(schema)
-    valid = {
-        "registry_version": 2,
-        "root": "card",
-        "elements": {"card": {"type": "Card", "props": {"title": "Hello"}}},
+def test_render_description_explains_slots_and_named_parts(registry_file):
+    async def check():
+        async with Client(create_server(registry_file=registry_file)) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            description = tools["render"].description
+            assert "slots_schema" in description
+            assert "named parts" in description
+            assert "props.tabs[].id" in description
+            assert "shell" in description
+            assert "root" in description
+
+    anyio.run(check)
+
+
+def test_render_stores_a_real_registry_tabs_spec_with_a_named_slot(tmp_path):
+    registry = json.loads(
+        (ROOT / "contracts/generated/components/registry.json").read_text()
+    )
+    bind = create_engine(f"sqlite:///{tmp_path / 'mcp-tabs.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    app_store = create_store("app", bind)
+    spec = {
+        "registry_version": registry["registry_version"],
+        "root": "tabs",
+        "elements": {
+            "tabs": {
+                "type": "Tabs",
+                "props": {
+                    "tabs": [{"id": "overview", "label": "Overview"}],
+                    "selected": "overview",
+                    "state": "default",
+                },
+                "slots": {"overview": ["note"]},
+            },
+            "note": {
+                "type": "Card",
+                "props": {"title": "Hello", "state": "default"},
+                "slots": {"content": []},
+            },
+        },
     }
-    assert validator.is_valid(valid)
-    assert not validator.is_valid({"components": [{"type": "Card"}]})
+
+    async def check():
+        async with Client(create_server(store=app_store)) as client:
+            result = await client.call_tool("render", {"message_spec": spec})
+            assert not result.is_error, result.content[0].text
+            spec_id = json.loads(result.content[0].text)["id"]
+            assert app_store.get(MessageSpec, spec_id).data == spec
+
+    anyio.run(check)
 
 
 def test_render_still_rejects_an_invented_shape_without_storing(

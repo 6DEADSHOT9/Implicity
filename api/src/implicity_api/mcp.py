@@ -8,6 +8,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import Tool as MCPTool
 
 from implicity_api.modules import app as app_module
 from implicity_api.modules.app import store as app_store
@@ -25,17 +26,31 @@ RENDER_INPUT_SCHEMA = {
     "$defs": {name: SCHEMA["$defs"][name] for name in ("Spec", "SpecElement")},
 }
 RENDER_DESCRIPTION = (
-    "Validate and save one message spec, returning its app minted id. "
+    "Validate and save one message spec, returning its app-minted id. "
     "Call catalogue first. registry_version is the catalogue's registry_version. "
     "Each element's type is a component name from catalogue (never a shell "
-    "component), its props follow that component's props_schema, and the keys of "
-    "its slots are that component's slots, each listing ids of other elements. "
+    "component) and its props follow that component's props_schema. Its slots "
+    "follow that component's slots_schema: a component with named parts, such as "
+    "Tabs (props.tabs[].id), uses its part ids as slot names even when its "
+    "catalogue slots list is empty. Each slot lists ids of other elements. "
     "root is the id of one element in elements."
 )
 
 
+class ImplicityServer(MCPServer):
+    # The SDK takes a tool's input schema from its function signature only, so the
+    # contract-derived one replaces Render's in the public listing.
+    async def list_tools(self) -> list[MCPTool]:
+        return [
+            tool.model_copy(update={"input_schema": RENDER_INPUT_SCHEMA})
+            if tool.name == "render"
+            else tool
+            for tool in await super().list_tools()
+        ]
+
+
 def create_server(registry_file: Path = REGISTRY_FILE, store=app_store) -> MCPServer:
-    server = MCPServer("Implicity")
+    server = ImplicityServer("Implicity")
 
     def read_registry() -> dict[str, Any]:
         return json.loads(registry_file.read_text())
@@ -151,7 +166,4 @@ def create_server(registry_file: Path = REGISTRY_FILE, store=app_store) -> MCPSe
         )
         return {"id": stored}
 
-    # shortcut: MCPServer has no public way to set a tool's input schema, so this
-    # reaches into its tool manager; revisit when the library offers one.
-    server._tool_manager.get_tool("render").parameters = RENDER_INPUT_SCHEMA
     return server
