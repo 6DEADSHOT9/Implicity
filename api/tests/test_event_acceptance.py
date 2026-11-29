@@ -345,7 +345,7 @@ def test_the_vocabulary_comes_from_the_registry_not_a_list_in_the_check():
 
 
 def test_a_slot_or_default_state_with_no_owning_component_fails():
-    # The capture wrapper rejects these (web/src/registry/capture.tsx), so the check must.
+    # The capture wrapper rejects these, so the check must.
     ownerless = copy.deepcopy(SAMPLE["message_sent"])
     for field, value in (("slot", "private_report"), ("default_state", "default")):
         bad = ownerless | {field: value}
