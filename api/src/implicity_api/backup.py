@@ -14,7 +14,7 @@ from sqlalchemy.engine import make_url
 
 from implicity_api.db import database_url
 from implicity_api.stores.agent_snapshot import discard_agent_records
-from implicity_api.stores.app import delete_temporary_conversations
+from implicity_api.stores.app import delete_temporary_conversations, discard_handoffs
 
 logger = logging.getLogger(__name__)
 SNAPSHOT_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})\.db$")
@@ -51,6 +51,8 @@ def _scrub(snapshot: Path) -> None:
             removed = delete_temporary_conversations(engine)
             # The Agent's mapping of those chats goes with them.
             discard_agent_records(engine, removed)
+        # Chats waiting for the Agent are already deleted: the list is left out.
+        discard_handoffs(engine)
     finally:
         engine.dispose()
     with closing(sqlite3.connect(snapshot)) as copy:

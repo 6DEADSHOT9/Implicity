@@ -60,10 +60,12 @@ def discard_unattached_message_specs(app_store=store, now=None) -> int:
 
 def discard_expired_temporary_chats(app_store=store, now=None, get_agent=None) -> int:
     expired = app_store.temporary_conversation_ids(before=temporary_chat_cutoff(now))
-    handled = ask_agent_to_delete(expired, get_agent) if expired else []
-    removed = (
-        app_store.delete_temporary_conversations(conversation_ids=handled)
-        if handled
-        else []
+    if not expired:
+        return 0
+    handled = ask_agent_to_delete(expired, get_agent)
+    refused = [i for i in expired if i not in handled]
+    return len(
+        app_store.delete_temporary_conversations(
+            conversation_ids=expired, hand_off=refused
+        )
     )
-    return len(removed)

@@ -93,10 +93,6 @@ def save_message(
     )
 
 
-class AgentUnavailableError(RuntimeError):
-    pass
-
-
 def delete_temporary_conversation(
     app_store, conversation_id: str, get_agent=None
 ) -> bool:
@@ -106,8 +102,12 @@ def delete_temporary_conversation(
     )
     if not ids:
         return False
-    # The Agent first, so a stop in between leaves a chat the next attempt finishes,
-    # never an Agent record with no chat to find it by.
-    if ask_agent_to_delete(ids, get_agent) != ids:
-        raise AgentUnavailableError("The Agent could not take over this chat's session")
-    return len(app_store.delete_temporary_conversations(conversation_ids=ids)) == 1
+    # The Agent first, so a stop in between leaves a chat the next attempt finishes.
+    # If it cannot accept the cleanup, the chat is deleted anyway and its id is saved
+    # in the same commit, for the App to hand over again later.
+    handled = ask_agent_to_delete(ids, get_agent)
+    refused = [i for i in ids if i not in handled]
+    removed = app_store.delete_temporary_conversations(
+        conversation_ids=ids, hand_off=refused
+    )
+    return len(removed) == 1

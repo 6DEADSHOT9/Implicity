@@ -303,12 +303,19 @@ class ModuleStore:
         )
 
     def delete_temporary_conversations(
-        self, *, conversation_ids: list[str] | None = None, before: str | None = None
+        self,
+        *,
+        conversation_ids: list[str] | None = None,
+        before: str | None = None,
+        hand_off: list[str] | None = None,
     ) -> list[str]:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns conversations")
         return delete_temporary_conversations(
-            self.__engine, conversation_ids=conversation_ids, before=before
+            self.__engine,
+            conversation_ids=conversation_ids,
+            before=before,
+            hand_off=hand_off,
         )
 
     def _validate(self, row: Any) -> None:

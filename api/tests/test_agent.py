@@ -1859,6 +1859,42 @@ def _temporary_with_a_turn(hermes, tmp_path, name="handoff.db"):
     return bind, app_store, agent, conversation.id, created
 
 
+def test_an_agent_that_could_not_accept_the_leave_gets_it_later_and_hermes_is_cleared(
+    hermes_sessions, tmp_path
+):
+    from implicity_api.models.app import Conversation
+    from implicity_api.stores.app import retry_agent_handoffs
+
+    bind, app_store, agent, conversation_id, _ = _temporary_with_a_turn(
+        hermes_sessions, tmp_path, "agent-down.db"
+    )
+    with bind.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_pending BEFORE INSERT ON pending_hermes_deletions "
+            "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+        )
+    # The Agent's own storage refuses the handoff, and the chat is deleted regardless.
+    assert _leave_with(agent, app_store, conversation_id) is True
+    assert app_store.list(Conversation) == []
+    with bind.connect() as connection:
+        queued = connection.exec_driver_sql(
+            "SELECT id FROM pending_agent_handoffs"
+        ).all()
+    assert [row[0] for row in queued] == [conversation_id]
+    assert hermes_sessions.state.live == {"hermes-1"}
+    with bind.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER reject_pending")
+    # The Agent recovers: the retry hands off, and Hermes's session is deleted.
+    assert retry_agent_handoffs(lambda: agent, bind) == 1
+    with bind.connect() as connection:
+        assert (
+            connection.exec_driver_sql("SELECT id FROM pending_agent_handoffs").all()
+            == []
+        )
+    assert hermes_sessions.state.live == set()
+    assert create_store("agent", bind).get(AgentSession, conversation_id) is None
+
+
 def test_a_stop_between_the_agent_call_and_the_app_commit_is_finished_later(
     hermes_sessions, tmp_path, monkeypatch
 ):

@@ -24,6 +24,7 @@ from implicity_api.stores.agent_snapshot import retry_pending_hermes_deletions
 from implicity_api.stores.app import (
     discard_expired_temporary_chats,
     discard_unattached_message_specs,
+    retry_agent_handoffs,
 )
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,7 @@ async def cleanup_message_specs() -> None:
 async def cleanup_temporary_chats(get_agent=None, bind=engine) -> None:
     try:
         await asyncio.to_thread(discard_expired_temporary_chats, get_agent, bind)
+        await asyncio.to_thread(retry_agent_handoffs, get_agent, bind)
         # The Agent's own housekeeping: it checks its own table, the App never does.
         await asyncio.to_thread(retry_pending_hermes_deletions, get_agent, bind)
     except Exception:
@@ -301,22 +303,21 @@ def create_app(
 
     @app.delete("/api/conversations/{conversation_id}", status_code=204)
     def leave_conversation(conversation_id: str) -> Response:
-        from implicity_api.modules.app.chat import (
-            AgentUnavailableError,
-            delete_temporary_conversation,
-        )
+        from implicity_api.modules.app.chat import delete_temporary_conversation
 
         try:
             deleted = delete_temporary_conversation(
                 get_conversation_store(), conversation_id, get_agent
             )
-        except AgentUnavailableError as error:
-            raise HTTPException(
-                status_code=503, detail="The chat could not be deleted yet"
-            ) from error
         except ValueError as error:
             raise HTTPException(
                 status_code=422, detail="Invalid conversation id"
+            ) from error
+        except Exception as error:
+            # The delete and the saved handoff are one commit: neither happened.
+            logger.exception("Could not delete a temporary chat")
+            raise HTTPException(
+                status_code=503, detail="The chat could not be deleted yet"
             ) from error
         if not deleted:
             raise HTTPException(

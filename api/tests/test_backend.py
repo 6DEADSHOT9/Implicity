@@ -62,6 +62,7 @@ TABLES_BY_OWNER = {
         "schedules",
         "workflows",
         "files",
+        "pending_agent_handoffs",
     },
     "agent": {
         "agent_sessions",
@@ -243,14 +244,17 @@ def test_table_ownership_is_keyed_by_owner_and_matches_storage_contract():
         "pending_hermes_deletions",
     }
     assert migration_tables["memory"] == TABLES_BY_OWNER["memory"] - {"consent"}
+    assert migration_tables["app"] == TABLES_BY_OWNER["app"] - {
+        "pending_agent_handoffs"
+    }
     assert {
         owner: tables
         for owner, tables in migration_tables.items()
-        if owner not in ("agent", "memory")
+        if owner not in ("agent", "memory", "app")
     } == {
         owner: tables
         for owner, tables in TABLES_BY_OWNER.items()
-        if owner not in ("agent", "memory")
+        if owner not in ("agent", "memory", "app")
     }
     quota_settings_migration = runpy.run_path(
         str(API_ROOT / "migrations/versions/0002_agent_quota_settings.py")

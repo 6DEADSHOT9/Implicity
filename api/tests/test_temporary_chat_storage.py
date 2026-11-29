@@ -523,3 +523,119 @@ def test_an_id_recorded_while_the_mapping_moves_goes_with_it(stores):
     assert agent_store.get(PendingDeletion, conversation_id).data == {
         "hermes_session_ids": ["a", "b"]
     }
+
+
+class RefusingAgent:
+    def __init__(self):
+        self.taken, self.refuse = [], True
+
+    def delete_conversation(self, conversation_id):
+        if self.refuse:
+            raise RuntimeError("the Agent cannot accept it now")
+        self.taken.append(conversation_id)
+        return True
+
+    def retry_pending_deletions(self):
+        return 0
+
+
+def handoff_ids(bind):
+    with bind.connect() as connection:
+        return [
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT id FROM pending_agent_handoffs"
+            )
+        ]
+
+
+def test_leaving_when_the_agent_cannot_accept_it_deletes_the_chat_and_keeps_its_id(
+    stores,
+):
+    from implicity_api.stores.app import retry_agent_handoffs
+
+    bind, app_store, _ = stores
+    ordinary = create_conversation(app_store)
+    temporary = create_conversation(app_store, temporary=True)
+    talk(app_store, temporary, "temporary words")
+    agent = RefusingAgent()
+    assert delete_temporary_conversation(app_store, temporary.id, lambda: agent)
+    # Gone at once, messages and specs too; only the id waits for the Agent.
+    assert app_store.get(Conversation, temporary.id) is None
+    assert app_store.list(Message) == []
+    assert app_store.list(MessageSpec) == []
+    assert app_store.get(Conversation, ordinary.id) is not None
+    assert handoff_ids(bind) == [temporary.id]
+    # Still refused: the entry stays, with no expiry.
+    assert retry_agent_handoffs(lambda: agent, bind) == 0
+    assert handoff_ids(bind) == [temporary.id]
+    # The Agent recovers: it takes the handoff and the entry goes.
+    agent.refuse = False
+    assert retry_agent_handoffs(lambda: agent, bind) == 1
+    assert agent.taken == [temporary.id]
+    assert handoff_ids(bind) == []
+
+    # Nothing left to do builds no Agent.
+    def refuse():
+        raise AssertionError("no Agent is needed when nothing is waiting")
+
+    assert retry_agent_handoffs(refuse, bind) == 0
+
+
+def test_an_expired_chat_the_agent_refused_is_deleted_and_handed_off_later(stores):
+    from implicity_api.stores.app import (
+        discard_expired_temporary_chats as discard_with_bind,
+    )
+
+    bind, app_store, _ = stores
+    temporary = create_conversation(
+        app_store, datetime.now(timezone.utc) - timedelta(days=2), True
+    )
+    agent = RefusingAgent()
+    assert discard_with_bind(lambda: agent, bind) == 1
+    assert app_store.get(Conversation, temporary.id) is None
+    assert handoff_ids(bind) == [temporary.id]
+
+
+def test_leaving_is_not_reported_done_when_the_handoff_cannot_be_saved(stores):
+    from sqlalchemy import event
+
+    bind, app_store, _ = stores
+    temporary = create_conversation(app_store, temporary=True)
+    talk(app_store, temporary, "temporary words")
+    armed = [True]
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def reject(_connection, _cursor, text, *_rest):
+        if armed[0] and text.lstrip().upper().startswith(
+            "INSERT INTO PENDING_AGENT_HANDOFFS"
+        ):
+            raise RuntimeError("the handoff cannot be saved")
+
+    agent = RefusingAgent()
+    with pytest.raises(Exception, match="cannot be saved"):
+        delete_temporary_conversation(app_store, temporary.id, lambda: agent)
+    # One transaction: neither the delete nor the handoff was saved.
+    assert app_store.get(Conversation, temporary.id) is not None
+    assert len(app_store.list(Message)) == 2
+    assert handoff_ids(bind) == []
+    armed[0] = False
+    assert delete_temporary_conversation(app_store, temporary.id, lambda: agent)
+    assert app_store.get(Conversation, temporary.id) is None
+    assert handoff_ids(bind) == [temporary.id]
+
+
+def test_a_backup_holds_no_handoff_entries(tmp_path):
+    live = tmp_path / "live.db"
+    bind, app_store, _ = make_stores(live)
+    temporary = create_conversation(app_store, temporary=True)
+    ordinary = create_conversation(app_store)
+    agent = RefusingAgent()
+    delete_temporary_conversation(app_store, temporary.id, lambda: agent)
+    assert handoff_ids(bind) == [temporary.id]
+    snapshot = backup_database(live, tmp_path / "backups", date(2026, 6, 1))
+    restored_bind, restored_app, _ = make_stores(snapshot)
+    assert handoff_ids(restored_bind) == []
+    assert [row.id for row in restored_app.list(Conversation)] == [ordinary.id]
+    # The live entry is untouched.
+    assert handoff_ids(bind) == [temporary.id]

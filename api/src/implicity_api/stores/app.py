@@ -2,7 +2,18 @@ import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import JSON, Column, MetaData, String, Table, delete, select, update
+from sqlalchemy import (
+    JSON,
+    Column,
+    MetaData,
+    String,
+    Table,
+    delete,
+    insert,
+    inspect,
+    select,
+    update,
+)
 from sqlalchemy.engine import Engine
 
 from implicity_api.db import engine
@@ -16,6 +27,9 @@ TEMPORARY_CHAT_RETENTION = timedelta(days=1)
 _tables = MetaData()
 _conversations = Table(
     "conversations", _tables, Column("id", String), Column("data", JSON)
+)
+_handoffs = Table(
+    "pending_agent_handoffs", _tables, Column("id", String), Column("data", JSON)
 )
 _messages = Table(
     "messages",
@@ -79,11 +93,14 @@ def delete_temporary_conversations(
     *,
     conversation_ids: list[str] | None = None,
     before: str | None = None,
+    hand_off: list[str] | None = None,
 ) -> list[str]:
     """Delete temporary chats, their messages and attached specs, in one transaction.
 
     Pass the chats to delete when they are left, or a cutoff for the daily cleanup.
-    Ordinary chats are never touched. Returns the ids removed.
+    Ordinary chats are never touched. `hand_off` names chats whose cleanup the Agent has
+    not accepted: their ids are saved in the same commit, so the chat is never deleted
+    without the id, nor the id saved without the delete. Returns the ids removed.
     """
     with bind.begin() as connection:
         ids = _temporary_ids(connection, conversation_ids, before)
@@ -118,7 +135,14 @@ def delete_temporary_conversations(
             .where(_conversations.c.id.in_(ids))
             .returning(_conversations.c.id)
         )
-        return [row.id for row in removed]
+        removed_ids = [row.id for row in removed]
+        waiting = [i for i in (hand_off or []) if i in removed_ids]
+        if waiting:
+            connection.execute(delete(_handoffs).where(_handoffs.c.id.in_(waiting)))
+            connection.execute(
+                insert(_handoffs), [{"id": i, "data": {}} for i in waiting]
+            )
+        return removed_ids
 
 
 def ask_agent_to_delete(
@@ -126,11 +150,11 @@ def ask_agent_to_delete(
 ) -> list[str]:
     """Ask the Agent, by its public interface, to delete each chat's Hermes session.
 
-    Returns the chats the Agent took over, the only ones the app then deletes: the
-    Agent has made its own durable record, so a Hermes failure is its to retry (a
-    False answer is not a failure here). A chat the Agent itself failed on stays, and
-    the next leave or daily cleanup tries again, so no Agent record is left behind.
-    The Agent is built only when there is something to ask, so startup stays light.
+    Returns the chats the Agent took over: it has made its own durable record, so a
+    Hermes failure is its to retry (a False answer is not a failure here). A chat the
+    Agent itself failed on is returned as not taken, and the App keeps its id to hand
+    over again later (`retry_agent_handoffs`). The Agent is built only when there is
+    something to ask, so startup stays light.
     """
     if get_agent is None:
         return list(conversation_ids)
@@ -149,13 +173,38 @@ def discard_expired_temporary_chats(
     get_agent: Callable | None = None, bind: Engine = engine
 ) -> int:
     expired = temporary_conversation_ids(bind, before=temporary_chat_cutoff())
-    handled = ask_agent_to_delete(expired, get_agent) if expired else []
-    removed = (
-        delete_temporary_conversations(bind, conversation_ids=handled)
-        if handled
-        else []
+    if not expired:
+        return 0
+    # Deleted at once whatever the Agent says: one it did not accept is kept as an id.
+    handled = ask_agent_to_delete(expired, get_agent)
+    refused = [i for i in expired if i not in handled]
+    return len(
+        delete_temporary_conversations(bind, conversation_ids=expired, hand_off=refused)
     )
-    return len(removed)
+
+
+def retry_agent_handoffs(get_agent: Callable | None, bind: Engine = engine) -> int:
+    """Hand the Agent each chat it has not accepted yet, until it does.
+
+    An entry has no expiry and goes only once the Agent has accepted it. The Agent is
+    built only when something is waiting, so startup stays light. Returns how many.
+    """
+    with bind.connect() as connection:
+        waiting = [row.id for row in connection.execute(select(_handoffs.c.id))]
+    if not waiting:
+        return 0
+    accepted = ask_agent_to_delete(waiting, get_agent)
+    if accepted:
+        with bind.begin() as connection:
+            connection.execute(delete(_handoffs).where(_handoffs.c.id.in_(accepted)))
+    return len(accepted)
+
+
+def discard_handoffs(bind: Engine) -> None:
+    """Empty the list in a copy of the database: a backup holds none of it."""
+    if inspect(bind).has_table(_handoffs.name):
+        with bind.begin() as connection:
+            connection.execute(delete(_handoffs))
 
 
 def create_app_store():

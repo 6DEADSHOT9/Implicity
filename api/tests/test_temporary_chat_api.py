@@ -142,29 +142,54 @@ def test_an_ordinary_chat_keeps_its_agent_session(tmp_path):
         assert agent.deleted == []
 
 
-def test_an_agent_that_raises_keeps_the_chat_for_the_next_attempt(tmp_path):
+def test_an_agent_that_cannot_accept_the_cleanup_does_not_keep_the_chat(tmp_path):
     class Failing(FakeAgent):
-        broken = True
-
         def delete_conversation(self, conversation_id):
             super().delete_conversation(conversation_id)
-            if self.broken:
-                raise RuntimeError("the agent store is unavailable")
-            return True
+            raise RuntimeError("the agent store is unavailable")
 
     agent = Failing()
     with make_client(tmp_path, agent) as client:
         temporary = client.post("/api/conversations", json={"temporary": True}).json()
         send(client, temporary["id"])
-        # Hermes failing is the Agent's to absorb; the Agent itself failing leaves the
-        # chat in place (still never listed), so no Agent record is left behind.
-        assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 503
-        assert len(stored_rows(tmp_path, "conversations")) == 1
-        assert client.get("/api/conversations").json() == []
-        agent.broken = False
+        # The chat is deleted at once; only its id is kept, for the Agent to take later.
         assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 204
+        assert client.get(f"/api/conversations/{temporary['id']}").status_code == 404
         assert stored_rows(tmp_path, "conversations") == []
         assert stored_rows(tmp_path, "messages") == []
+        assert [row[0] for row in stored_rows(tmp_path, "pending_agent_handoffs")] == [
+            temporary["id"]
+        ]
+
+
+def test_leaving_fails_honestly_when_the_apps_own_write_fails_too(tmp_path):
+    class Failing(FakeAgent):
+        def delete_conversation(self, conversation_id):
+            raise RuntimeError("the agent store is unavailable")
+
+    bind = create_engine(f"sqlite:///{tmp_path / 'temporary.db'}")
+    for metadata in METADATA.values():
+        metadata.create_all(bind)
+    client = TestClient(
+        create_app(chat_agent=Failing(), app_store_override=create_store("app", bind))
+    )
+    with client:
+        temporary = client.post("/api/conversations", json={"temporary": True}).json()
+        send(client, temporary["id"])
+        with bind.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER reject_handoff BEFORE INSERT ON pending_agent_handoffs "
+                "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+            )
+        # Neither write was saved, so the leave is not reported as done.
+        assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 503
+        assert len(stored_rows(tmp_path, "conversations")) == 1
+        assert len(stored_rows(tmp_path, "messages")) == 2
+        assert stored_rows(tmp_path, "pending_agent_handoffs") == []
+        with bind.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER reject_handoff")
+        assert client.delete(f"/api/conversations/{temporary['id']}").status_code == 204
+        assert stored_rows(tmp_path, "conversations") == []
 
 
 def cleanup_store(tmp_path, now):
@@ -197,7 +222,7 @@ def test_the_daily_cleanup_asks_the_agent_to_delete_each_leftover(tmp_path):
     assert agent.deleted == [made["old-temporary"]]
 
 
-def test_the_daily_cleanup_keeps_a_chat_the_agent_could_not_handle(tmp_path):
+def test_the_daily_cleanup_deletes_a_chat_the_agent_could_not_handle(tmp_path):
     from datetime import datetime, timezone
 
     from implicity_api.modules.app import discard_expired_temporary_chats
@@ -214,11 +239,11 @@ def test_the_daily_cleanup_keeps_a_chat_the_agent_could_not_handle(tmp_path):
             return True
 
     agent = Failing()
-    assert discard_expired_temporary_chats(app_store, now, lambda: agent) == 1
-    # The other leftover was still handled; the failed one waits for the next cleanup.
+    assert discard_expired_temporary_chats(app_store, now, lambda: agent) == 2
     assert sorted(agent.deleted) == sorted([made["old-temporary"], older])
+    # Both leftovers are gone at once; the one the Agent refused is kept as an id.
     remaining = {row.id for row in app_store.list(Conversation)}
-    assert remaining == {made["new-temporary"], made["old-ordinary"], older}
+    assert remaining == {made["new-temporary"], made["old-ordinary"]}
 
 
 def test_the_cleanup_removes_chats_without_touching_the_agents_storage(tmp_path):
