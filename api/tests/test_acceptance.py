@@ -582,6 +582,7 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
             (b / name).write_text(FIXTURE if name == "compose.yaml" else "")
         stack = acceptance.Stack(b, own)
         stack.claim()  # nothing has this project's name yet
+        stack.record_owner()  # as a fresh run does when it creates the stack
         stack.compose("up", "-d", "--no-build", "--pull", "never")
         assert listed(own)[0] and listed(unrelated)[0]
         # A nested command, like the compose calls in setup, sees this run's project.
@@ -600,7 +601,7 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
         assert stack.teardown() == "removed"
         assert listed(own) == ([], [])
         assert listed(unrelated) == before  # untouched: containers and volume both
-        # A project name that is somebody else's directory is left in place.
+        # A project this directory never recorded making is left in place.
         compose_project(c, impostor, "up", "-d")
         refused = acceptance.Stack(b, impostor)
         assert "not this run's" in refused.teardown()
@@ -626,12 +627,17 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
             )
 
 
-def retained(tmp_path, name="implicity review", project="implicity-acceptance-1"):
+def retained(
+    tmp_path, name="implicity review", project="implicity-acceptance-1", record=True
+):
     directory = tmp_path / name
     directory.mkdir()
     (directory / ".env.example").write_text("")
     (directory / ".env").write_text(f"COMPOSE_PROJECT_NAME={project}\n")
-    return acceptance.Stack(directory, project)
+    stack = acceptance.Stack(directory, project)
+    if record:
+        stack.record_owner()  # what a fresh run writes when it creates the stack
+    return stack
 
 
 def test_follow_up_commands_name_this_stack_and_survive_a_path_with_spaces(tmp_path):
@@ -979,3 +985,103 @@ def test_the_port_acceptance_resolves_is_the_port_docker_published(
         assert published.rsplit(":", 1)[1] == values["WEB_PORT"] == chosen
     finally:
         stack.compose("down", "--volumes", "--remove-orphans", check=False)
+
+
+def test_a_project_with_no_containers_is_still_refused_without_an_ownership_record(
+    tmp_path, monkeypatch
+):
+    # A stopped project has no containers to carry a label, but its volumes remain.
+    stack = retained(tmp_path, record=False)
+    calls = []
+    monkeypatch.setattr(stack, "owned", lambda: (True, ""))  # nothing to contradict it
+    monkeypatch.setattr(stack, "compose", lambda *a, **k: calls.append(a))
+    outcome = stack.teardown()
+    assert outcome.refused and not calls
+    assert "ownership record" in outcome.why
+
+
+def test_an_ownership_record_for_another_project_or_directory_does_not_count(tmp_path):
+    stack = retained(tmp_path)
+    assert stack.may_act() == (True, "")
+    other = acceptance.Stack(stack.directory, "some-other-project")
+    assert not other.may_act()[0]  # the record names a different project
+    record = json.loads((stack.directory / ".acceptance-owner").read_text())
+    record["directory"] = "/somewhere/else"
+    (stack.directory / ".acceptance-owner").write_text(json.dumps(record))
+    assert not stack.may_act()[0]
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_a_stopped_foreign_project_with_volumes_is_refused_and_its_data_survives(
+    tmp_path, monkeypatch
+):
+    foreign, mine = (f"acc-test-{n}-{uuid.uuid4().hex[:6]}" for n in "fm")
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+    try:
+        compose_project(a, foreign, "up", "-d")
+        compose_project(
+            a, foreign, "stop"
+        )  # a documented stop: containers go, volumes stay
+        assert listed(foreign)[1]
+        # The review directory's .env names that project, but it never made it.
+        for name in ("compose.yaml", ".env.example"):
+            (b / name).write_text(FIXTURE if name == "compose.yaml" else "")
+        (b / ".env").write_text(f"COMPOSE_PROJECT_NAME={foreign}\n")
+        attempted = []
+        real = acceptance.Stack.compose
+        monkeypatch.setattr(
+            acceptance.Stack,
+            "compose",
+            lambda self, *args, **kw: attempted.append(args) or real(self, *args, **kw),
+        )
+        code, text = acceptance.teardown_here(b, {})
+        assert code == 1 and "ownership record" in text
+        assert not any("down" in call or "rm" in call for call in attempted)
+        assert listed(foreign)[1]  # the volume survived
+        assert "docker compose" not in text and "--volumes" not in text
+        # The recorded owner: stop, then the checked removal takes everything.
+        for name in ("compose.yaml", ".env.example"):
+            (a / name).write_text(FIXTURE if name == "compose.yaml" else "")
+        (a / ".env").write_text(f"COMPOSE_PROJECT_NAME={foreign}\n")
+        owner = acceptance.Stack(a, foreign)
+        owner.record_owner()
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 0, text
+        assert listed(foreign) == ([], [])
+    finally:
+        for project, directory in ((foreign, a), (mine, b)):
+            compose_file = str(directory / "compose.yaml")
+            subprocess.run(
+                ["docker", "compose", "-p", project, "-f", compose_file]
+                + ["down", "--volumes", "--remove-orphans"],
+                capture_output=True,
+                cwd=directory,
+            )
+
+
+def test_after_a_late_refusal_the_whole_console_has_no_command_for_that_project(
+    tmp_path, monkeypatch, capsys
+):
+    stack = retained(tmp_path)
+    results = {
+        "1 one command brings it up": ("PASS", "ok"),
+        "2 chat through Hermes": ("NEEDS A PERSON", stack.sign_in_message()),
+    }
+    assert stack.resume_command() in results["2 chat through Hermes"][1]
+    # Ownership is refused only now, after the checks ran.
+    monkeypatch.setattr(
+        stack, "may_act", lambda: (False, "container c1 was started in '/x'")
+    )
+    results = acceptance.close_out(stack, stack.directory, results, keep=True)
+    acceptance.report(results)
+    printed = capsys.readouterr().out
+    for command in (
+        "docker compose",
+        "make acceptance-stack",
+        "make acceptance-down",
+        "--volumes",
+    ):
+        assert command not in printed, command
+    assert "c1" in printed and stack.directory.exists()

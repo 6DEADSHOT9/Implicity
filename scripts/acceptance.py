@@ -32,6 +32,7 @@ from implicity_api import setup  # noqa: E402
 from implicity_api.modules.event_source import acceptance as events  # noqa: E402
 
 PASS, FAIL, HUMAN = "PASS", "FAIL", "NEEDS A PERSON"
+OWNER_FILE = ".acceptance-owner"
 PROJECT_LABEL = "com.docker.compose.project"
 WORKDIR_LABEL = "com.docker.compose.project.working_dir"
 RENDER, CATALOGUE = "mcp__implicity__render", "mcp__implicity__catalogue"
@@ -128,6 +129,9 @@ class Stack:
         return f"cd {shlex.quote(str(self.directory))} && make acceptance-stack"
 
     def sign_in_message(self) -> str:
+        ok, why = self.may_act()
+        if not ok:
+            return f"Hermes is signed out. No command is suggested for project {self.project}: {why}"
         provider = setup.hermes_model()["provider"]
         # The same pinned project, file and dotenv as every other command here.
         sign_in = self.command(
@@ -265,6 +269,50 @@ class Stack:
                 )
         return True, ""
 
+    def _record(self) -> dict:
+        return {
+            "project": self.project,
+            "directory": os.path.realpath(self.directory),
+            "compose_file": os.path.realpath(self.directory / "compose.yaml"),
+            "env_file": os.path.realpath(self.directory / ".env"),
+        }
+
+    def record_owner(self) -> None:
+        """Write down, in this directory, which project it made. A container's label does not
+        survive a stop, so this is what lets a stopped stack still be told from someone else's."""
+        (self.directory / OWNER_FILE).write_text(json.dumps(self._record()))
+
+    def _recorded(self) -> tuple[bool, str]:
+        path = self.directory / OWNER_FILE
+        if not path.exists():
+            return (
+                False,
+                f"no ownership record for project {self.project} in {self.directory}",
+            )
+        try:
+            written = json.loads(path.read_text())
+        except ValueError:
+            written = None
+        if written != self._record():
+            return False, (
+                f"the ownership record in {self.directory} is not for project {self.project} here"
+            )
+        return True, ""
+
+    def may_act(self) -> tuple[bool, str]:
+        """Whether to say anything about this project: a record that is here must match, and
+        no container may belong to another directory."""
+        if (self.directory / OWNER_FILE).exists():
+            ok, why = self._recorded()
+            if not ok:
+                return False, why
+        return self.owned()
+
+    def may_remove(self) -> tuple[bool, str]:
+        """Whether to remove anything: this directory must have recorded making the project."""
+        ok, why = self._recorded()
+        return (ok, why) if not ok else self.may_act()
+
     def claim(self) -> None:
         """Refuse a project name that already has resources: they would not be this run's."""
         if found := self.existing():
@@ -274,7 +322,7 @@ class Stack:
 
     def teardown(self) -> Outcome:
         """Remove this run's own resources, after checking they are its own and that all went."""
-        ok, why = self.owned()
+        ok, why = self.may_remove()
         if not ok:
             return refusal(why)
         done = self.compose(
@@ -301,7 +349,7 @@ def handoff(stack: Stack, clone: Path, kept: bool, outcome: str | None) -> str:
     project whose containers are not this clone's, and removal is offered only through
     `make acceptance-down`, which runs the same ownership check as automatic cleanup."""
     if outcome is None:
-        ok, why = stack.owned()
+        ok, why = stack.may_remove()
         outcome = Outcome("") if ok else refusal(why)
     if outcome.refused:
         return (
@@ -320,6 +368,28 @@ def handoff(stack: Stack, clone: Path, kept: bool, outcome: str | None) -> str:
     return (
         f"Teardown: {outcome}\nThe clone is kept at {clone}. To try again, run\n{retry}"
     )
+
+
+def close_out(stack: Stack, clone: Path, results: dict, keep: bool) -> dict:
+    """End of a fresh run: tidy up or hand over, then make the results agree with that.
+
+    If ownership is refused now, even after checks that printed commands for the project,
+    those commands are taken out: nothing is suggested for a project this directory does
+    not own. The results are changed in place and returned.
+    """
+    kept = keep or any(status == HUMAN for status, _ in results.values())
+    outcome = None if kept else finish(stack, clone, stack.teardown())
+    print(handoff(stack, clone, kept, outcome))
+    ok, why = stack.may_act()
+    if not ok:
+        for name, (status, detail) in list(results.items()):
+            if status == HUMAN:
+                results[name] = (
+                    status,
+                    f"Hermes is signed out. No command is suggested for project "
+                    f"{stack.project}: {why}",
+                )
+    return results
 
 
 def teardown_here(directory: Path, environ) -> tuple[int, str]:
@@ -697,6 +767,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
     stack = Stack(clone, project)
     stack.env.update(ports)  # an explicit value beats anything the caller had exported
     stack.claim()
+    stack.record_owner()
     results: dict[str, tuple[str, str]] = {}
 
     def bootstrap():
@@ -716,9 +787,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
         print(
             f"\nClone: {clone}\nCompose project: {project}  web http://127.0.0.1:{web}"
         )
-        kept = keep or any(status == HUMAN for status, _ in results.values())
-        outcome = None if kept else finish(stack, clone, stack.teardown())
-        print(handoff(stack, clone, kept, outcome))
+        close_out(stack, clone, results, keep)
 
 
 def report(results: dict[str, tuple[str, str]]) -> int:
