@@ -71,3 +71,13 @@ def save_message(
             },
         )
     )
+
+
+def delete_temporary_conversation(app_store, conversation_id: str) -> bool:
+    """Leaving a temporary chat deletes it. An ordinary chat is never deleted here."""
+    return (
+        app_store.delete_temporary_conversations(
+            conversation_id=str(UUID(conversation_id))
+        )
+        == 1
+    )

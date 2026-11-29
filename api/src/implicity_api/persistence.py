@@ -14,7 +14,10 @@ from implicity_api.models.agent import AgentSession
 from implicity_api.models.app import Message, MessageSpec
 from implicity_api.models.engine import Decision
 from implicity_api.models.metadata import METADATA
-from implicity_api.stores.app import delete_unattached_message_specs_before
+from implicity_api.stores.app import (
+    delete_temporary_conversations,
+    delete_unattached_message_specs_before,
+)
 
 TABLE_OWNERS = {
     table.name: owner
@@ -163,6 +166,15 @@ class ModuleStore:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns message specs")
         return delete_unattached_message_specs_before(cutoff, self.__engine)
+
+    def delete_temporary_conversations(
+        self, *, conversation_id: str | None = None, before: str | None = None
+    ) -> int:
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns conversations")
+        return delete_temporary_conversations(
+            self.__engine, conversation_id=conversation_id, before=before
+        )
 
     def _validate(self, row: Any) -> None:
         model = type(row)

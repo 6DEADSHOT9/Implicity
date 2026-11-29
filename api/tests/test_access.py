@@ -105,9 +105,25 @@ def test_the_passcode_comes_from_the_environment(monkeypatch):
         assert remote.get("/health", headers=basic("from-env")).status_code == 200
 
 
-def test_hermes_reaches_the_tool_server_without_the_passcode():
-    with client(OTHER_DEVICE) as remote:
-        assert remote.get("/mcp").status_code != 401
+def test_hermes_reaches_the_tool_server_directly_without_the_passcode():
+    # Hermes calls the API itself over the internal network: no proxy in between.
+    with client(OTHER_DEVICE) as hermes:
+        assert hermes.get("/mcp").status_code != 401
+
+
+def test_the_tool_server_is_not_open_through_a_proxy_hop():
+    # Anything that came through a proxy (a published port) is judged like any path.
+    for address in (OTHER_DEVICE[0], "203.0.113.7"):
+        proxy, headers = proxied(address)
+        with proxy:
+            assert proxy.get("/mcp", headers=headers).status_code == 401
+            assert (
+                proxy.get("/mcp", headers={**headers, **basic(PASSCODE)}).status_code
+                != 401
+            )
+    with client(OTHER_DEVICE) as unproven:
+        forwarded = {"X-Forwarded-For": "127.0.0.1"}
+        assert unproven.get("/mcp", headers=forwarded).status_code == 401
 
 
 def test_the_machine_itself_is_open_through_the_authenticated_proxy():

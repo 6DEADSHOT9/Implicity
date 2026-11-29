@@ -5,7 +5,11 @@ from implicity_api.models.app import MessageSpec as MessageSpec
 from implicity_api.stores.app import (
     UNATTACHED_MESSAGE_SPEC_RETENTION as UNATTACHED_MESSAGE_SPEC_RETENTION,
 )
-from implicity_api.stores.app import create_app_store, expiry_cutoff
+from implicity_api.stores.app import (
+    create_app_store,
+    expiry_cutoff,
+    temporary_chat_cutoff,
+)
 
 store = create_app_store()
 
@@ -51,3 +55,7 @@ def attach_message_spec(message_id: str, spec_id: str, app_store=store) -> None:
 
 def discard_unattached_message_specs(app_store=store, now=None) -> int:
     return app_store.delete_unattached_message_specs_before(expiry_cutoff(now))
+
+
+def discard_expired_temporary_chats(app_store=store, now=None) -> int:
+    return app_store.delete_temporary_conversations(before=temporary_chat_cutoff(now))

@@ -1,10 +1,9 @@
-import { useId, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "./components/ui/card";
 import { Label } from "./components/ui/label";
 import { Switch } from "./components/ui/switch";
 
-export const CONSENT_KEY = "implicity.consent";
 export type Consent = { memory: boolean; deleted_drafts: boolean; state_inference: boolean };
 const switches: { id: keyof Consent; label: string; line: string }[] = [
   { id: "memory", label: "Memory", line: "Remember what matters from your chats, so answers fit you." },
@@ -12,21 +11,20 @@ const switches: { id: keyof Consent; label: string; line: string }[] = [
   { id: "state_inference", label: "State inference", line: "Notice from how you type and read when you are rushed or tired, and adapt to it." },
 ];
 
-/** All three are on by default (ADR 0015). Storage can be unavailable, so nothing here may throw. */
-export function loadConsent(): Consent | undefined {
-  try {
-    const value = JSON.parse(localStorage.getItem(CONSENT_KEY) ?? "null");
-    return switches.every(({ id }) => typeof value?.[id] === "boolean") ? value : undefined;
-  } catch {
-    return undefined;
-  }
+/** All three are on by default (ADR 0015). The server keeps the one answer, so every browser reads it from there. */
+type Answer = "unanswered" | Consent;
+
+async function loadConsent(): Promise<Answer> {
+  const response = await fetch("/consent");
+  if (response.status === 404) return "unanswered";
+  if (!response.ok) throw new Error("consent could not be read");
+  return await response.json() as Consent;
 }
 
-/** Whether the choices were kept. Onboarding is not complete until they are. */
-function saveConsent(consent: Consent) {
+/** Whether the choices were kept. Onboarding is not complete until the server has them. */
+async function saveConsent(consent: Consent) {
   try {
-    localStorage.setItem(CONSENT_KEY, JSON.stringify(consent));
-    return true;
+    return (await fetch("/consent", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(consent) })).ok;
   } catch {
     return false;
   }
@@ -36,7 +34,13 @@ export function Onboarding({ onDone }: { onDone: (consent: Consent) => void }) {
   const [step, setStep] = useState<"intro" | "consent">("intro");
   const [consent, setConsent] = useState<Consent>({ memory: true, deleted_drafts: true, state_inference: true });
   const [failed, setFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
   const prefix = useId();
+  const start = async () => {
+    setSaving(true);
+    if (await saveConsent(consent)) onDone(consent);
+    else { setFailed(true); setSaving(false); }
+  };
   return <main className="flex h-full min-h-0 items-center justify-center overflow-y-auto p-space-4">
     {step === "intro"
       ? <Card className="w-full max-w-content">
@@ -52,13 +56,20 @@ export function Onboarding({ onDone }: { onDone: (consent: Consent) => void }) {
           </div>)}
           <p className="break-words text-sm">A typing profile is kept: how you type, never what you type.</p>
         </CardContent>
-        <CardFooter><div className="flex min-w-0 flex-col gap-space-2">{failed && <p role="alert" className="break-words text-sm text-destructive">Your choices could not be saved. Try again.</p>}<Button type="button" onClick={() => { if (saveConsent(consent)) onDone(consent); else setFailed(true); }}>Start</Button></div></CardFooter>
+        <CardFooter><div className="flex min-w-0 flex-col gap-space-2">{failed && <p role="alert" className="break-words text-sm text-destructive">Your choices could not be saved. Try again.</p>}<Button type="button" disabled={saving} onClick={() => void start()}>Start</Button></div></CardFooter>
       </Card>}
   </main>;
 }
 
-/** The intro and consent screen on first run; the app once the person has agreed. */
+/** The intro and consent screen until the server has the person's answer; then the app. */
 export function FirstRun({ children }: { children: ReactNode }) {
-  const [consent, setConsent] = useState(loadConsent);
-  return consent ? children : <Onboarding onDone={setConsent} />;
+  const [answer, setAnswer] = useState<Answer | "loading" | "failed">("loading");
+  const load = useCallback(() => {
+    setAnswer("loading");
+    loadConsent().then(setAnswer, () => setAnswer("failed"));
+  }, []);
+  useEffect(load, [load]);
+  if (answer === "loading") return null;
+  if (answer === "failed") return <main className="flex h-full min-h-0 flex-col items-center justify-center gap-space-3 p-space-4"><p role="alert">Your choices could not be loaded.</p><Button type="button" onClick={load}>Try again</Button></main>;
+  return answer === "unanswered" ? <Onboarding onDone={setAnswer} /> : children;
 }

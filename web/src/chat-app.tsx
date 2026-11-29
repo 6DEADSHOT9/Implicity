@@ -216,6 +216,19 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
   const [temporary, setTemporary] = useState(false);
   const [quota, setQuota] = useState("Unknown");
   const [error, setError] = useState(false);
+  // A temporary chat exists only while it is open: leaving it deletes it. If the request is lost,
+  // the server's daily cleanup removes what is left.
+  const open = useRef<string | undefined>(undefined);
+  const leaveTemporary = useCallback((next?: Conversation | ConversationSummary & { temporary?: boolean }) => {
+    const left = open.current;
+    open.current = next?.temporary ? next.id : undefined;
+    if (left && left !== open.current) void fetch(`/api/conversations/${left}`, { method: "DELETE", keepalive: true }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    const onPageHide = () => leaveTemporary();
+    window.addEventListener("pagehide", onPageHide);
+    return () => { window.removeEventListener("pagehide", onPageHide); leaveTemporary(); };
+  }, [leaveTemporary]);
   const refreshQuota = useCallback(async () => {
     try {
       const value = await request<Quota>("/api/quota");
@@ -230,6 +243,7 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
   const openConversation = useCallback(async (id: string) => {
     try {
       const opened = await request<Conversation>(`/api/conversations/${id}`);
+      leaveTemporary(opened);
       setConversation(opened);
       // The server decides, so a temporary chat can never come back as an ordinary one.
       setTemporary(opened.temporary === true);
@@ -238,13 +252,14 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
     } catch {
       setError(true);
     }
-  }, []);
+  }, [leaveTemporary]);
 
   const newChat = useCallback(async (isTemporary = false) => {
     try {
       const created = await request<ConversationSummary>("/api/conversations", isTemporary
         ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ temporary: true }) }
         : { method: "POST" });
+      leaveTemporary(isTemporary ? { ...created, temporary: true } : created);
       // A temporary chat stays out of the list of chats.
       if (!isTemporary) setConversations((current) => [created, ...current.filter(({ id }) => id !== created.id)]);
       setTemporary(isTemporary);
@@ -254,7 +269,7 @@ export function ChatApp({ captureRegistry }: { captureRegistry?: CaptureRegistry
     } catch {
       setError(true);
     }
-  }, []);
+  }, [leaveTemporary]);
 
   useEffect(() => {
     let current = true;

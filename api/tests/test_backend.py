@@ -50,6 +50,7 @@ TABLES_BY_OWNER = {
         "inferences",
         "typing_profiles",
         "guest_patterns",
+        "consent",
     },
     "app": {
         "conversations",
@@ -233,10 +234,15 @@ def test_table_ownership_is_keyed_by_owner_and_matches_storage_contract():
         owner: set(tables) for owner, tables in migration["TABLES_BY_OWNER"].items()
     }
     assert migration_tables["agent"] == TABLES_BY_OWNER["agent"] - {"quota_settings"}
+    assert migration_tables["memory"] == TABLES_BY_OWNER["memory"] - {"consent"}
     assert {
-        owner: tables for owner, tables in migration_tables.items() if owner != "agent"
+        owner: tables
+        for owner, tables in migration_tables.items()
+        if owner not in ("agent", "memory")
     } == {
-        owner: tables for owner, tables in TABLES_BY_OWNER.items() if owner != "agent"
+        owner: tables
+        for owner, tables in TABLES_BY_OWNER.items()
+        if owner not in ("agent", "memory")
     }
     quota_settings_migration = runpy.run_path(
         str(API_ROOT / "migrations/versions/0002_agent_quota_settings.py")

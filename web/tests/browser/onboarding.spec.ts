@@ -1,6 +1,56 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type BrowserContext } from "@playwright/test";
 
-test("first run shows the intro and the consent screen once, then the chat", async ({ page }) => {
+type Choices = { memory: boolean; deleted_drafts: boolean; state_inference: boolean };
+
+// The server keeps the one answer; both browsers below talk to the same one.
+function consentServer() {
+  const server = { saved: undefined as Choices | undefined, puts: 0, failNextPut: false };
+  return { server, install: async (context: BrowserContext) => {
+    await context.route("**/consent", (route) => {
+      if (route.request().method() === "PUT") {
+        server.puts += 1;
+        if (server.failNextPut) { server.failNextPut = false; return route.fulfill({ status: 500, json: { detail: "broken" } }); }
+        server.saved = route.request().postDataJSON();
+        return route.fulfill({ json: server.saved });
+      }
+      return server.saved ? route.fulfill({ json: server.saved }) : route.fulfill({ status: 404, json: { detail: "Consent has not been given" } });
+    });
+    await context.route("**/api/quota", (route) => route.fulfill({ json: { state: "ok", windows: [], resets_at: null } }));
+    await context.route("**/api/conversations", (route) => route.fulfill({ json: [] }));
+  } };
+}
+
+test("a failed save keeps onboarding open, and a second browser is not asked again once it succeeds", async ({ browser }) => {
+  const { server, install } = consentServer();
+  const first = await browser.newContext();
+  await install(first);
+  const page = await first.newPage();
+  await page.goto("/chat.html");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("switch", { name: "Memory" }).click();
+  server.failNextPut = true;
+  await page.getByRole("button", { name: "Start" }).click();
+  await expect(page.getByRole("alert")).toContainText("could not be saved");
+  await expect(page.getByRole("switch", { name: "Memory" })).not.toBeChecked();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Welcome to Implicity" })).toBeVisible();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Start" }).click();
+  await expect(page.getByRole("button", { name: "Temporary chat" }).first()).toBeVisible();
+  expect(server.saved).toEqual({ memory: true, deleted_drafts: true, state_inference: true });
+  // A different browser, with its own empty storage, opens the chat without being asked.
+  const second = await browser.newContext();
+  await install(second);
+  const other = await second.newPage();
+  await other.goto("/chat.html");
+  await expect(other.getByRole("button", { name: "Temporary chat" }).first()).toBeVisible();
+  await expect(other.getByRole("heading", { name: "Welcome to Implicity" })).toHaveCount(0);
+  await first.close();
+  await second.close();
+});
+
+test("first run shows the intro and the consent screen once, then the chat", async ({ context, page }) => {
+  await consentServer().install(context);
   await page.route("**/api/quota", (route) => route.fulfill({ json: { state: "ok", windows: [], resets_at: null } }));
   await page.route("**/api/conversations", (route) => route.fulfill({ json: [] }));
   await page.goto("/chat.html");

@@ -3,46 +3,51 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).parents[2]
-SERVICES = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+COMPOSE = yaml.safe_load((ROOT / "compose.yaml").read_text())
+SERVICES = COMPOSE["services"]
 
 
 def published(service):
     return [str(port) for port in SERVICES[service].get("ports", [])]
 
 
-def test_only_the_host_gate_is_published_and_only_on_this_machine():
-    gates = [name for name in SERVICES if "web-host-gate" == name]
-    assert gates == ["web-host-gate"]
-    assert published("web-development") == []
-    assert published("api-development") == []
-    assert all(port.startswith("127.0.0.1:") for port in published("web-host-gate"))
-    assert published("web-host-gate")
+def test_the_web_port_is_published_on_this_machines_loopback_only():
+    web = published("web-development")
+    assert web
+    assert all(port.startswith("127.0.0.1:") for port in web)
 
 
-def test_other_containers_cannot_reach_the_host_gate():
-    # The gate shares a network with the dev server and nothing else on it.
-    gate = SERVICES["web-host-gate"]["networks"]
-    assert gate == ["host-edge"]
-    sharing = [
+def test_the_api_and_its_tool_server_are_published_nowhere():
+    # The tool server shares the API's port (/mcp): unpublished, published nowhere.
+    for service in ("api-development", "api-production"):
+        assert published(service) == []
+
+
+def test_no_published_port_can_reach_the_api_by_another_route():
+    # Only a service published to the host could carry /mcp out; only the web server is.
+    reaching = {
         name
         for name, service in SERVICES.items()
-        if "host-edge" in (service.get("networks") or [])
-    ]
-    assert sorted(sharing) == ["web-development", "web-host-gate"]
+        if "api-development:8000" in str(service.get("environment", ""))
+    } - {"api-development"}
+    assert reaching == {"web-development"}
+    # Its proxy forwards /api and /consent only: see vite-proxy.test.ts.
 
 
-def test_the_dev_server_does_not_declare_its_callers_local():
+def test_the_web_server_calls_its_callers_local_because_it_is_loopback_published():
     environment = SERVICES["web-development"]["environment"]
-    assert not any("HOST_ONLY" in name for name in environment)
-    # It tells the gate's traffic from everyone else's by a secret the gate adds.
-    assert "IMPLICITY_HOST_GATE_SECRET" in environment
-    assert "IMPLICITY_HOST_GATE_SECRET" in SERVICES["web-host-gate"]["environment"]
+    assert environment["IMPLICITY_PROXY_PUBLISHED_ON_HOST_ONLY"] == "true"
+    assert all(port.startswith("127.0.0.1:") for port in published("web-development"))
+    # No gate stands in front of it: local containers count as the machine (ADR 0030).
+    assert not any("gate" in name for name in SERVICES)
+    assert "host-edge" not in COMPOSE["networks"]
+    assert not any("GATE" in name for name in environment)
+    assert not (ROOT / "deploy" / "host-gate").exists()
 
 
-def test_the_gate_adds_its_secret_to_everything_it_forwards():
-    caddyfile = (ROOT / "deploy" / "host-gate" / "Caddyfile").read_text()
-    assert "reverse_proxy web-development:5173" in caddyfile
-    assert "header_up X-Implicity-Host-Gate {$IMPLICITY_HOST_GATE_SECRET}" in caddyfile
+def test_the_api_trusts_the_proxy_only_through_a_secret():
+    for service in ("api-development", "api-production", "web-development"):
+        assert "IMPLICITY_PROXY_SECRET" in SERVICES[service]["environment"]
 
 
 def test_the_readme_requires_an_engine_without_the_loopback_exposure_bugs():
@@ -51,3 +56,8 @@ def test_the_readme_requires_an_engine_without_the_loopback_exposure_bugs():
     # after a firewalld reload (GHSA-x4rx-4gw3-53p4); 28.3.3 fixes it.
     assert "Docker Engine 28.3.3 or newer" in readme
     assert "Docker Engine 28 or newer" not in readme
+
+
+def test_the_readme_says_local_containers_count_as_this_machine():
+    readme = " ".join((ROOT / "README.md").read_text().split()).lower()
+    assert "containers on this machine count as the machine itself" in readme

@@ -6,7 +6,9 @@ import ipaddress
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-# Hermes reaches the tool server over the compose network, behind its own host list.
+# Hermes reaches the tool server directly over the stack's internal network (ADR 0030).
+# A request that came through a proxy, as a published port's traffic does, is judged as
+# any other is.
 OPEN_PATHS = ("/mcp",)
 
 
@@ -67,7 +69,8 @@ class RequireDevicePasscode:
             scope, self.proxy_secret
         ):
             return await self.app(scope, receive, send)
-        if scope["path"].startswith(OPEN_PATHS) or (
+        direct = _header(scope, b"x-forwarded-for") is None
+        if (direct and scope["path"].startswith(OPEN_PATHS)) or (
             self.passcode and _passcode_given(scope, self.passcode)
         ):
             return await self.app(scope, receive, send)

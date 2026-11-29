@@ -6,18 +6,22 @@ import traceback
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from typing import Any
 
 from anyio import Lock, create_task_group, sleep_forever
 from anyio.abc import TaskGroup, TaskStatus
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import Response, StreamingResponse
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from implicity_api.access import RequireDevicePasscode
 from implicity_api.backup import daily_backups
-from implicity_api.stores.app import discard_unattached_message_specs
+from implicity_api.stores.app import (
+    discard_expired_temporary_chats,
+    discard_unattached_message_specs,
+)
 
 logger = logging.getLogger(__name__)
 MCP_PATH = "/mcp"
@@ -122,10 +126,18 @@ async def cleanup_message_specs() -> None:
         logger.exception("Unattached message spec cleanup failed")
 
 
+async def cleanup_temporary_chats() -> None:
+    try:
+        await asyncio.to_thread(discard_expired_temporary_chats)
+    except Exception:
+        logger.exception("Temporary chat cleanup failed")
+
+
 async def daily_message_spec_cleanup() -> None:
     while True:
         await asyncio.sleep(24 * 60 * 60)
         await cleanup_message_specs()
+        await cleanup_temporary_chats()
 
 
 def create_app(
@@ -133,6 +145,7 @@ def create_app(
     *,
     chat_agent=None,
     app_store_override=None,
+    consent_store_override=None,
     passcode: str | None = None,
     proxy_secret: str | None = None,
 ) -> FastAPI:
@@ -179,6 +192,7 @@ def create_app(
         nonlocal mcp_http, mcp_start
         async with create_task_group() as task_group:
             await cleanup_message_specs()
+            await cleanup_temporary_chats()
             tasks = [
                 asyncio.create_task(daily_backups()),
                 asyncio.create_task(daily_message_spec_cleanup()),
@@ -200,6 +214,7 @@ def create_app(
     )
     agent = chat_agent
     conversation_store = app_store_override
+    consent_store = consent_store_override
 
     def get_agent():
         nonlocal agent
@@ -217,9 +232,35 @@ def create_app(
             conversation_store = store
         return conversation_store
 
+    def get_consent_store():
+        nonlocal consent_store
+        if consent_store is None:
+            from implicity_api.modules.memory import store
+
+            consent_store = store
+        return consent_store
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/consent")
+    def read_consent() -> dict:
+        from implicity_api.modules.memory.consent import get_consent
+
+        choices = get_consent(get_consent_store())
+        if choices is None:
+            raise HTTPException(status_code=404, detail="Consent has not been given")
+        return choices
+
+    @app.put("/consent")
+    def save_consent(body: Any = Body(None)) -> dict:
+        from implicity_api.modules.memory.consent import put_consent
+
+        try:
+            return put_consent(get_consent_store(), body)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/api/quota")
     def quota() -> dict:
@@ -243,6 +284,24 @@ def create_app(
         from implicity_api.modules.app.chat import list_conversations
 
         return list_conversations(get_conversation_store())
+
+    @app.delete("/api/conversations/{conversation_id}", status_code=204)
+    def leave_conversation(conversation_id: str) -> Response:
+        from implicity_api.modules.app.chat import delete_temporary_conversation
+
+        try:
+            deleted = delete_temporary_conversation(
+                get_conversation_store(), conversation_id
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="Invalid conversation id"
+            ) from error
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail="Temporary conversation does not exist"
+            )
+        return Response(status_code=204)
 
     @app.get("/api/conversations/{conversation_id}")
     def conversation(conversation_id: str) -> dict:
