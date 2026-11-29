@@ -28,7 +28,8 @@ function locate(answer: Element, win: Window) {
   for (let parent = answer.parentElement; parent; parent = parent.parentElement) {
     const { overflowX, overflowY, display } = win.getComputedStyle(parent);
     if (!/(auto|scroll|hidden|clip|overlay)/.test(`${overflowX} ${overflowY}`)) continue;
-    if (/^(inline|contents)/.test(display)) continue;
+    // A plain inline box or `display: contents` has no box to clip with; inline-block, inline-flex and the like do.
+    if (/^(inline|contents)$/.test(display)) continue;
     // What clips is the padding box, inside the border and any scrollbar, not the border box.
     const edge = parent.getBoundingClientRect();
     const left = edge.left + parent.clientLeft;

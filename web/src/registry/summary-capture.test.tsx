@@ -335,6 +335,41 @@ describe("reading statistics", () => {
     expect(named(await sent(), "turn_summary")[0].reading).toMatchObject({ time_on_answer: 0, furthest_point: 0.25 });
   });
 
+  /** A wrapper with a 100 px client area (inside a 300 px border) around the answer: whether it clips depends on its display. */
+  async function wrapped(display: string) {
+    const outer = document.createElement("div");
+    const answer = document.createElement("div");
+    outer.style.overflowX = "hidden";
+    outer.style.overflowY = "hidden";
+    outer.style.display = display;
+    answer.dataset.slot = "answer-content";
+    outer.append(answer);
+    addStray(outer);
+    outer.getBoundingClientRect = () => box(0, 700);
+    // An inline box has no client area in a browser: all four are 0.
+    const clips = !/^(inline|contents)$/.test(display);
+    for (const [name, value] of [["clientHeight", clips ? 100 : 0], ["clientWidth", clips ? 600 : 0], ["clientTop", clips ? 300 : 0], ["clientLeft", 0]] as const) Object.defineProperty(outer, name, { value, configurable: true });
+    place(answer, 300, 400);
+    press("Send");
+    press("Answer");
+    wait(3000);
+    press("Send");
+    return named(await sent(), "turn_summary")[0].reading;
+  }
+
+  it.each(["block", "inline-block", "inline-flex", "flex", "grid", "inline-grid"])("clips by a %s ancestor's client area", async (display) => {
+    mount();
+    expect(await wrapped(display)).toMatchObject({ time_on_answer: 0, furthest_point: 0.25 });
+  });
+
+  it.each(["inline", "contents"])("adds no clip for an %s wrapper, which has no box to clip with", async (display) => {
+    mount();
+    place(scroller(), 0, 700);
+    // The wrapper sits outside everything, so with no phantom clip the answer is judged against the window alone.
+    const reading = await wrapped(display);
+    expect(reading.time_on_answer).toBe(3);
+  });
+
   it("counts no progress or time for an answer that is in the viewport only while the page is hidden", async () => {
     mount();
     press("Send");

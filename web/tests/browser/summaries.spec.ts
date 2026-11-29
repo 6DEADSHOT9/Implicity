@@ -1,5 +1,6 @@
 import { gunzipSync } from "node:zlib";
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import validateEvent from "../../src/contracts/event-validator.js";
 
 test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
 
@@ -32,18 +33,19 @@ const named = (events: Sent[], name: string) => events.filter(({ event }) => eve
 const typing = ["backspace_rate", "burst_count", "composing_time", "key_gap_spread", "mean_key_gap", "pause_count"];
 const shared = ["contracts_version", "device_class", "distinct_id", "event_id", "input_type", "layout_version", "name", "registry_version", "session_id", "timestamp", "token"];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const oneOf = (...values: string[]) => (value: unknown) => values.includes(value as string);
+const text = (pattern: RegExp) => (value: unknown) => typeof value === "string" && pattern.test(value);
+const oneOf = (...values: string[]) => (value: unknown) => typeof value === "string" && values.includes(value);
 const count = (value: unknown) => Number.isInteger(value) && (value as number) >= 0;
 const measure = (value: unknown) => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
 const share = (value: unknown) => typeof value === "number" && value >= 0 && value <= 1;
-const kind = /^(casual|coding|writing|analysis|other|kind_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+const kinds = /^(casual|coding|writing|analysis|other|kind_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 /** The value each field of a summary may hold: closed values, ids, timestamps and typed measurements. Anything else, at any depth, fails. */
 const values: Record<string, (value: unknown) => boolean> = {
-  event_id: (value) => uuid.test(String(value)),
-  timestamp: (value) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(String(value)),
-  session_id: (value) => uuid.test(String(value)),
-  conversation_id: (value) => uuid.test(String(value)),
-  distinct_id: (value) => uuid.test(String(value)),
+  event_id: text(uuid),
+  timestamp: text(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+  session_id: text(uuid),
+  conversation_id: text(uuid),
+  distinct_id: text(uuid),
   token: (value) => value === "phc_browser_test_key",
   contracts_version: (value) => value === 1,
   layout_version: (value) => Number.isInteger(value) && (value as number) >= 1,
@@ -52,7 +54,7 @@ const values: Record<string, (value: unknown) => boolean> = {
   input_type: oneOf("mouse", "touch", "pen", "none"),
   local_hour_bucket: oneOf("night", "morning", "afternoon", "evening"),
   day_type: oneOf("weekday", "weekend"),
-  kinds: (value) => Array.isArray(value) && new Set(value).size === value.length && value.every((item) => kind.test(String(item))),
+  kinds: (value) => Array.isArray(value) && new Set(value).size === value.length && value.every((item) => typeof item === "string" && kinds.test(item)),
   duration: measure, active_time: measure, turns: count,
   "typing.composing_time": measure, "typing.mean_key_gap": measure, "typing.key_gap_spread": measure, "typing.backspace_rate": (value) => value === null || share(value),
   "typing.burst_count": count, "typing.pause_count": count,
@@ -67,6 +69,9 @@ function expectOnlyAllowed(properties: Record<string, unknown>, name: string, ow
   expect(keys(properties)).toEqual(top);
   for (const [group, allowed] of Object.entries(own)) if (allowed.length) expect(keys(properties[group])).toEqual(allowed);
   expect(properties.name).toBe(name);
+  // The generated event validator checks the contract, wire types included. The two fields the SDK adds are not part of it.
+  const { distinct_id: _distinct, token: _token, ...contract } = properties;
+  expect((validateEvent as (event: unknown) => boolean)(contract), "the contract validator rejects the summary").toBe(true);
   const leaves = (value: unknown, path: string): [string, unknown][] => value !== null && typeof value === "object" && !Array.isArray(value)
     ? Object.entries(value).flatMap(([key, inner]) => leaves(inner, path ? `${path}.${key}` : key))
     : [[path, value]];
@@ -176,7 +181,7 @@ test("reading a tall answer moves progress with the scroll while the share in vi
   expect(result.time_before_next_action).toBeGreaterThanOrEqual(14);
 });
 
-for (const [name, query] of [["an outer box", "?clipped"], ["an outer box with a thick border", "?clipped&bordered"]]) test(`an answer clipped by ${name} is not on screen however its own container is scrolled`, async ({ context, page }) => {
+for (const [name, query] of [["an outer box", "?clipped"], ["an outer box with a thick border", "?clipped&bordered"], ...["block", "inline-block", "inline-flex"].map((display) => [`a ${display} box with a thick border`, `?clipped&bordered&display=${display}`])]) test(`an answer clipped by ${name} is not on screen however its own container is scrolled`, async ({ context, page }) => {
   const reading = await read(page, context, query);
   await reading.send();
   await reading.answer();
@@ -186,3 +191,13 @@ for (const [name, query] of [["an outer box", "?clipped"], ["an outer box with a
   const { reading: result } = await reading.finish();
   expect(result.time_on_answer).toBeLessThan(1);
 });
+
+for (const wrapper of ["inline", "contents"]) test(`an ${wrapper} wrapper with overflow hidden clips nothing`, async ({ context, page }) => {
+  const reading = await read(page, context, `?wrapper=${wrapper}`);
+  await reading.send();
+  await reading.answer();
+  await page.clock.runFor(4000);
+  const { reading: result } = await reading.finish();
+  expect(result.time_on_answer).toBeGreaterThanOrEqual(4);
+});
+
