@@ -83,6 +83,7 @@ async def get(path):
             "scheme": "http",
             "path": path,
             "query_string": b"",
+            "client": ("127.0.0.1", 1234),
             "headers": [(b"host", b"test")],
         },
         receive,

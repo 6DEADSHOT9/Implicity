@@ -2,21 +2,30 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import traceback
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from typing import Any
 
 from anyio import Lock, create_task_group, sleep_forever
 from anyio.abc import TaskGroup, TaskStatus
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import Response, StreamingResponse
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from implicity_api.access import RequireDevicePasscode
 from implicity_api.backup import daily_backups
-from implicity_api.stores.app import discard_unattached_message_specs
+from implicity_api.db import engine
+from implicity_api.stores.agent_snapshot import retry_pending_hermes_deletions
+from implicity_api.stores.app import (
+    discard_expired_temporary_chats,
+    discard_unattached_message_specs,
+    retry_agent_handoffs,
+)
 
 logger = logging.getLogger(__name__)
 MCP_PATH = "/mcp"
@@ -121,10 +130,21 @@ async def cleanup_message_specs() -> None:
         logger.exception("Unattached message spec cleanup failed")
 
 
-async def daily_message_spec_cleanup() -> None:
+async def cleanup_temporary_chats(get_agent=None, bind=engine) -> None:
+    try:
+        await asyncio.to_thread(discard_expired_temporary_chats, get_agent, bind)
+        await asyncio.to_thread(retry_agent_handoffs, get_agent, bind)
+        # The Agent's own housekeeping: it checks its own table, the App never does.
+        await asyncio.to_thread(retry_pending_hermes_deletions, get_agent, bind)
+    except Exception:
+        logger.exception("Temporary chat cleanup failed")
+
+
+async def daily_message_spec_cleanup(get_agent=None) -> None:
     while True:
         await asyncio.sleep(24 * 60 * 60)
         await cleanup_message_specs()
+        await cleanup_temporary_chats(get_agent)
 
 
 def create_app(
@@ -132,7 +152,12 @@ def create_app(
     *,
     chat_agent=None,
     app_store_override=None,
+    consent_store_override=None,
+    passcode: str | None = None,
+    proxy_secret: str | None = None,
 ) -> FastAPI:
+    passcode = passcode or os.getenv("IMPLICITY_PASSCODE")
+    proxy_secret = proxy_secret or os.getenv("IMPLICITY_PROXY_SECRET")
     if allowed_hosts is None:
         allowed_hosts = os.getenv(
             "MCP_ALLOWED_HOSTS", "localhost:*,127.0.0.1:*,[::1]:*"
@@ -174,9 +199,10 @@ def create_app(
         nonlocal mcp_http, mcp_start
         async with create_task_group() as task_group:
             await cleanup_message_specs()
+            await cleanup_temporary_chats(get_agent)
             tasks = [
                 asyncio.create_task(daily_backups()),
-                asyncio.create_task(daily_message_spec_cleanup()),
+                asyncio.create_task(daily_message_spec_cleanup(get_agent)),
             ]
             mcp_start = task_group, Lock()
             try:
@@ -190,16 +216,26 @@ def create_app(
                 mcp_start = None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(
+        RequireDevicePasscode, passcode=passcode, proxy_secret=proxy_secret
+    )
     agent = chat_agent
     conversation_store = app_store_override
+    consent_store = consent_store_override
+
+    agent_lock = threading.Lock()
 
     def get_agent():
+        # One Agent for the whole app: a leave can only see the turns registered on the
+        # Agent it uses, so two first requests must not each build one. The cleanup
+        # runs on threads, hence a thread lock.
         nonlocal agent
-        if agent is None:
-            from implicity_api.modules.agent import HermesAgent
+        with agent_lock:
+            if agent is None:
+                from implicity_api.modules.agent import HermesAgent
 
-            agent = HermesAgent()
-        return agent
+                agent = HermesAgent()
+            return agent
 
     def get_conversation_store():
         nonlocal conversation_store
@@ -209,20 +245,54 @@ def create_app(
             conversation_store = store
         return conversation_store
 
+    def get_consent_store():
+        nonlocal consent_store
+        if consent_store is None:
+            from implicity_api.modules.memory import store
+
+            consent_store = store
+        return consent_store
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/consent")
+    def read_consent() -> dict:
+        from implicity_api.modules.memory.consent import get_consent
+
+        choices = get_consent(get_consent_store())
+        if choices is None:
+            raise HTTPException(status_code=404, detail="Consent has not been given")
+        return choices
+
+    @app.put("/consent")
+    def save_consent(body: Any = Body(None)) -> dict:
+        from implicity_api.modules.memory.consent import put_consent
+
+        try:
+            return put_consent(get_consent_store(), body)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/api/quota")
     def quota() -> dict:
         return asdict(get_agent().quota())
 
     @app.post("/api/conversations")
-    def new_conversation() -> dict:
+    def new_conversation(body: dict | None = None) -> dict:
         from implicity_api.modules.app.chat import create_conversation
 
-        conversation = create_conversation(get_conversation_store())
-        get_agent().start_conversation(conversation.id)
+        temporary = (body or {}).get("temporary", False)
+        if not isinstance(temporary, bool):
+            raise HTTPException(status_code=422, detail="temporary must be a boolean")
+        conversation = create_conversation(
+            get_conversation_store(), temporary=temporary
+        )
+        if temporary:
+            get_agent().start_conversation(conversation.id, temporary=True)
+        else:
+            get_agent().start_conversation(conversation.id)
         return {"id": conversation.id, **conversation.data}
 
     @app.get("/api/conversations")
@@ -230,6 +300,30 @@ def create_app(
         from implicity_api.modules.app.chat import list_conversations
 
         return list_conversations(get_conversation_store())
+
+    @app.delete("/api/conversations/{conversation_id}", status_code=204)
+    def leave_conversation(conversation_id: str) -> Response:
+        from implicity_api.modules.app.chat import delete_temporary_conversation
+
+        try:
+            deleted = delete_temporary_conversation(
+                get_conversation_store(), conversation_id, get_agent
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="Invalid conversation id"
+            ) from error
+        except Exception as error:
+            # The delete and the saved handoff are one commit: neither happened.
+            logger.exception("Could not delete a temporary chat")
+            raise HTTPException(
+                status_code=503, detail="The chat could not be deleted yet"
+            ) from error
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail="Temporary conversation does not exist"
+            )
+        return Response(status_code=204)
 
     @app.get("/api/conversations/{conversation_id}")
     def conversation(conversation_id: str) -> dict:
@@ -257,6 +351,7 @@ def create_app(
         from implicity_api.modules.app.chat import (
             conversation_exists,
             save_message,
+            temporary_history,
         )
 
         conversation_store = get_conversation_store()
@@ -292,7 +387,12 @@ def create_app(
             raise HTTPException(status_code=422, detail="A text message is required")
 
         try:
-            agent_parts, release = agent.admit(conversation_id, UserMessage(text))
+            agent_parts, release = agent.admit(
+                conversation_id,
+                UserMessage(
+                    text, history=temporary_history(conversation_store, conversation_id)
+                ),
+            )
         except Exception as error:
             if isinstance(error, (RuntimeError, ValueError)):
                 if str(error) == "Hermes API key is not configured":

@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import look from "../../contracts/looks/default.json" with { type: "json" };
 import { ChatApp } from "./chat-app";
+import { FirstRun } from "./onboarding";
 import { applyLookTokens } from "./look-tokens";
 import { registry } from "./registry";
 import "./tokens.css";
@@ -14,4 +15,4 @@ const applyMode = () => {
 };
 applyMode();
 colorScheme.addEventListener("change", applyMode);
-createRoot(document.getElementById("root")!).render(<ChatApp captureRegistry={registry} />);
+createRoot(document.getElementById("root")!).render(<FirstRun><ChatApp captureRegistry={registry} /></FirstRun>);

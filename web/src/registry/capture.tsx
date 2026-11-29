@@ -4,7 +4,7 @@ import schema from "../../../contracts/schemas/index.json" with { type: "json" }
 import type { Event } from "../contracts/generated";
 import type { SkeletonEntry } from "./define-skeleton";
 import { deviceClass, SECONDS_DECIMAL_PLACES } from "./capture-rules";
-import { createSessionHolder, safeStore, watchSession, type SessionStamp } from "./capture-session";
+import { createSessionHolder, safeStore, watchSession, watchTabLifecycle, type SessionStamp } from "./capture-session";
 import { watchSignals } from "./capture-watch";
 
 type SharedField = "event_id" | "timestamp" | "contracts_version" | "session_id" | "conversation_id" | "kind" | "layout_version" | "registry_version" | "device_class" | "input_type";
@@ -15,7 +15,8 @@ export type CaptureSink = (event: CapturedEvent, producer?: string) => void;
 type SessionCapture = (event: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => boolean;
 export type AppIdType = "command" | "kind" | "proposal" | "decision";
 export type CaptureRegistry = { version: number; entries: ReadonlyMap<string, { meta: Pick<SkeletonEntry["meta"], "slots" | "defaultStates" | "commands"> }> };
-export type CaptureContextValue = Pick<Event, "session_id" | "layout_version"> & Pick<Partial<Event>, "conversation_id" | "kind">;
+/** `temporary` marks a temporary chat: nothing leaves the page, whoever produced it. */
+export type CaptureContextValue = Pick<Event, "session_id" | "layout_version"> & Pick<Partial<Event>, "conversation_id" | "kind"> & { temporary?: boolean };
 
 const CaptureContext = createContext<CaptureSink>(() => {});
 function requireBrowserSession(): string { throw new Error("Chat requires a browser session"); }
@@ -59,12 +60,12 @@ export function createValidatedCapture({ context: contextSource, registry, send,
   }
   const known = (kind: string) => coreKinds.has(kind) || ids.has("kind", kind);
   return (fields: CapturedEvent, producer?: string, stamp?: SessionStamp, claim?: () => boolean) => {
-    if (isExcludedEvent(fields.name)) return false;
+    const context = typeof contextSource === "function" ? contextSource() : contextSource;
+    if (context.temporary || isExcludedEvent(fields.name)) return false;
     // A summary keeps its measurements when a Kind is not one this page knows (a late claim by another page): the Kind is left out.
     // The list itself is required: only a well-formed one is filtered, and any other shape is left for validation to reject.
     if (fields.name === "session_summary" && Array.isArray(fields.kinds) && fields.kinds.every((kind) => typeof kind === "string")) fields = { ...fields, kinds: [...new Set(fields.kinds.filter(known))] };
     if (typeof stamp?.scope?.kind === "string" && !known(stamp.scope.kind)) stamp = { ...stamp, scope: { ...stamp.scope, kind: undefined } };
-    const context = typeof contextSource === "function" ? contextSource() : contextSource;
     const sessionEvent = fields.name === "session_started" || fields.name === "session_ended" || fields.name === "session_summary";
     // An event stamped with its own scope (a turn summary) belongs to that conversation, not the page's current one.
     const own = stamp?.scope ?? (sessionEvent ? {} : context);
@@ -141,30 +142,35 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
 }) {
   // Chat needs a session id for message storage even when event capture is off.
   // Use tab-only storage in that case so another page never finds an unsent session.
-  const active = enabled && !temporary && Boolean(import.meta.env.VITE_POSTHOG_API_KEY);
+  // A temporary chat never ends or replaces the captured session: the holder stays, and only the sink below is shut.
+  const active = enabled && Boolean(import.meta.env.VITE_POSTHOG_API_KEY);
   /** What session events go through; a no-op whenever this provider is not mounted and active. */
   const captureRef = useRef<SessionCapture>(() => false);
   const liveRef = useRef<SessionCapture>(() => false);
+  // A provider that starts temporary has no session yet; once there is one, a temporary chat keeps it.
+  const everStored = useRef(false);
+  if (!temporary) everStored.current = true;
+  const ready = everStored.current;
   const signalsRef = useRef<ReturnType<typeof watchSignals>>(undefined);
   const holder = useMemo(() => {
-    if (!active && !sessionRequired) return;
+    if (!ready || (!active && !sessionRequired)) return;
     const tab = safeStore(() => sessionStorage);
     if (!active) return createSessionHolder({ tab, shared: tab, lock: null, measure: false, emit: (_event, _stamp, claim) => claim?.() ?? true });
     return createSessionHolder({
       tab, shared: safeStore(() => localStorage), top: window.top === window,
       emit: (event, stamp, claim) => captureRef.current(event, undefined, stamp, claim),
     });
-  }, [active, sessionRequired]);
+  }, [active, sessionRequired, ready]);
   const sink = useMemo<CaptureSink>(() => {
     if (!holder || !active) {
       captureRef.current = liveRef.current = () => false;
       return () => {};
     }
-    const capture = createPostHogCapture(() => ({ session_id: holder.id, layout_version: layoutVersion, ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind ? { kind } : {}) }), registry, ids);
+    const capture = createPostHogCapture(() => ({ session_id: holder.id, layout_version: layoutVersion, temporary, ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind ? { kind } : {}) }), registry, ids);
     // Installed during render, because children's mount effects run before this provider's.
     captureRef.current = liveRef.current = capture;
     return (event, producer) => {
-      if (event.name === "session_started" || event.name === "session_ended") return;
+      if (temporary || event.name === "session_started" || event.name === "session_ended") return;
       holder.ensureActive();
       // One clock reading stamps the event and becomes the session's last event time.
       const at = Date.now();
@@ -172,8 +178,11 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       // A turn is measured whether or not its event was accepted. Only a Kind the wrapper knows is kept with it.
       signalsRef.current?.onEvent(event.name, at, { ...(conversationId ? { conversation_id: conversationId } : {}), ...(kind && (coreKinds.has(kind) || ids.has("kind", kind)) ? { kind } : {}) });
     };
-  }, [holder, active, layoutVersion, conversationId, kind, registry, ids]);
+  }, [holder, active, temporary, layoutVersion, conversationId, kind, registry, ids]);
   useEffect(() => {
+    // Not watched inside a temporary chat: its activity is not the session's, and its idle end waits.
+    // The tab still releases its session at page hide, so a reload from there keeps it.
+    if (holder && temporary) return watchTabLifecycle(holder);
     if (!holder) return;
     captureRef.current = liveRef.current;
     const stop = watchSession(holder);
@@ -182,7 +191,7 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
       // An end claim still waiting for its lock must not be marked sent by an unmounted provider.
       captureRef.current = () => false;
     };
-  }, [holder, sink]);
+  }, [holder, sink, temporary]);
   useEffect(() => {
     // Not in a temporary chat, whether or not the provider stays active for it: nothing there is measured.
     if (!holder || !active || temporary) return;
@@ -193,13 +202,16 @@ export function BrowserCaptureProvider({ children, registry, ids = emptyIds, tem
     signalsRef.current = signals;
     return () => { signals.stop(); signalsRef.current = undefined; };
   }, [holder, active, temporary, sink]);
+  // Messages of a temporary chat are stored under an id of their own, so they never join the captured session.
+  const temporaryId = useRef<string>(undefined);
   const sessionId = useMemo(() => {
+    if (temporary) return () => (temporaryId.current ??= crypto.randomUUID());
     if (!holder) return requireBrowserSession;
     return () => {
       holder.activity();
       return holder.id;
     };
-  }, [holder]);
+  }, [holder, temporary]);
   return <BrowserSessionContext.Provider value={sessionId}><CaptureProvider sink={sink}>{children}</CaptureProvider></BrowserSessionContext.Provider>;
 }
 

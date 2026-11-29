@@ -735,3 +735,18 @@ def test_setup_rejects_timezone_abbreviation(tmp_path, monkeypatch):
 def test_provider_setup_lives_in_event_source():
     source = Path(setup.__file__).read_text().lower()
     assert "posthog" not in source
+
+
+def test_setup_generates_a_passcode_and_keeps_an_existing_one(tmp_path, monkeypatch):
+    for name in ("PASSCODE", "PROXY_SECRET"):
+        monkeypatch.delenv(f"IMPLICITY_{name}", raising=False)
+    example = Path(__file__).parents[2] / ".env.example"
+    env = tmp_path / ".env"
+    values = setup.ensure_env(env, example)
+    first = values["IMPLICITY_PASSCODE"]
+    assert len(first) >= 32 and not first.startswith("replace-with-")
+    # The proxy's secret is its own, never the passcode.
+    assert len(values["IMPLICITY_PROXY_SECRET"]) >= 32
+    assert values["IMPLICITY_PROXY_SECRET"] != first
+    assert "IMPLICITY_HOST_GATE_SECRET" not in values
+    assert setup.ensure_env(env, example)["IMPLICITY_PASSCODE"] == first

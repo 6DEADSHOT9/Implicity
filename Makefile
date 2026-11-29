@@ -1,4 +1,4 @@
-.PHONY: install lint lint-python lint-typescript test test-python test-typescript contracts-generate contracts-check contracts-runtime-check registry-generate registry-check token-styles-check up-development up-production down compose-api-check compose-smoke setup
+.PHONY: install lint lint-python lint-typescript test test-python test-typescript contracts-generate contracts-check contracts-runtime-check registry-generate registry-check token-styles-check up-development up-production down compose-api-check compose-smoke compose-access-smoke postgres-storage-check setup
 
 PNPM = npx --yes pnpm@12.23.0
 NODE = node
@@ -16,7 +16,7 @@ lint-python:
 lint-typescript: contracts-check
 	$(PNPM) lint
 
-test: compose-api-check contracts-check contracts-runtime-check token-styles-check test-python test-typescript
+test: compose-api-check postgres-storage-check contracts-check contracts-runtime-check token-styles-check test-python test-typescript
 
 contracts-generate:
 	uv run --locked python scripts/generate-contracts.py
@@ -65,3 +65,9 @@ compose-api-check:
 
 compose-smoke:
 	./scripts/compose-smoke.sh
+
+compose-access-smoke:
+	./scripts/compose-access-smoke.sh
+
+postgres-storage-check:
+	./scripts/postgres-storage-check.sh

@@ -4,6 +4,9 @@ import { expect, test, type BrowserContext, type Locator, type Page } from "@pla
 
 test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
 
+// The first-run screen is covered in onboarding.spec.ts; these specs start from a person whose answer the server already holds.
+test.beforeEach(({ context }) => context.route("**/consent", (route) => route.fulfill({ json: { memory: true, deleted_drafts: true, state_inference: true } })));
+
 const first = "550e8400-e29b-41d4-a716-446655440050";
 const second = "550e8400-e29b-41d4-a716-446655440051";
 
@@ -102,6 +105,94 @@ test("real chat navigation sends closed events and shares the message's session 
   for (const privateText of [draft, prompt, "A private answer.", "print(2)"]) {
     expect(JSON.stringify(events)).not.toContain(privateText);
   }
+});
+
+async function stubTemporary(context: BrowserContext, page: Page) {
+  const events = await watchEvents(context);
+  const temporary = "550e8400-e29b-41d4-a716-446655440052";
+  await stubConversations(page);
+  const created: unknown[] = [];
+  const deleted: string[] = [];
+  // Watched as a request, because one sent as the page unloads may never get an answer.
+  page.on("request", (request) => { if (request.method() === "DELETE") deleted.push(new URL(request.url()).pathname.split("/").at(-1)!); });
+  await page.route(`**/api/conversations/${temporary}`, (route) => route.request().method() === "DELETE" ? route.fulfill({ status: 204 }) : route.fallback());
+  await page.route("**/api/conversations", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    created.push(route.request().postDataJSON());
+    return route.fulfill({ json: { id: temporary, title: "New chat", temporary: true } });
+  });
+  await page.route("**/api/chat", (route) => route.fulfill({
+    status: 200, headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" },
+    body: [
+      { type: "start", messageId: "assistant" },
+      { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: "A private answer." },
+      { type: "text-end", id: "text" },
+      { type: "finish" },
+    ].map((part) => `data: ${JSON.stringify(part)}\n\n`).join("") + "data: [DONE]\n\n",
+  }));
+  return { events, created, deleted, temporary };
+}
+
+test("a temporary chat sends no event, then events resume in a stored chat", async ({ context, page }) => {
+  const { events, created, deleted, temporary } = await stubTemporary(context, page);
+  await page.goto("/chat.html");
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(1);
+  await page.getByRole("button", { name: "Temporary chat" }).click();
+  await expect(page.getByRole("heading", { name: "Temporary chat" })).toBeVisible();
+  const input = page.getByRole("textbox", { name: "Message" });
+  await input.fill("A private draft long enough to count when it is cleared.");
+  await input.fill("");
+  await input.fill("A private prompt");
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect(page.getByRole("article", { name: "Message" }).getByText("A private answer.")).toBeVisible();
+  await page.getByRole("button", { name: /Second conversation/ }).click();
+  await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(2);
+  const names = events.map(({ event }) => event);
+  // Between leaving the first chat and entering the second, the temporary chat sent nothing.
+  expect(names.slice(names.indexOf("conversation_ended"))).toEqual(expect.not.arrayContaining(["message_sent", "draft_deleted", "answer_shown"]));
+  expect(events.some(({ properties }) => properties.conversation_id === temporary)).toBe(false);
+  expect(created).toEqual([{ temporary: true }]);
+  // Leaving it for a stored chat deleted it.
+  expect(deleted).toEqual([temporary]);
+  // Going into a temporary chat and back is one session: same id, one start.
+  const started = events.filter(({ event }) => event === "conversation_started");
+  expect(started[1].properties.session_id).toBe(started[0].properties.session_id);
+  expect(events.filter(({ event }) => event === "session_started")).toHaveLength(1);
+  expect(names.slice(names.indexOf("conversation_ended")).filter((name) => name !== "component_shown" && name !== "component_seen")).toEqual(["conversation_ended", "conversation_started"]);
+});
+
+test("reloading from a temporary chat deletes it, keeps the session and sends nothing for it", async ({ context, page }) => {
+  const { events, temporary } = await stubTemporary(context, page);
+  await context.addInitScript(() => {
+    const send = window.fetch;
+    window.fetch = (...args) => {
+      const init = args[1] as RequestInit | undefined;
+      if (init?.method === "DELETE") sessionStorage.setItem("left-temporary", JSON.stringify([...JSON.parse(sessionStorage.getItem("left-temporary") ?? "[]"), { url: String(args[0]), keepalive: init.keepalive }]));
+      return send(...args);
+    };
+  });
+  await page.goto("/chat.html");
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(1);
+  await page.getByRole("button", { name: "Temporary chat" }).click();
+  await expect(page.getByRole("heading", { name: "Temporary chat" })).toBeVisible();
+  const input = page.getByRole("textbox", { name: "Message" });
+  await input.fill("A private prompt");
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect(page.getByRole("article", { name: "Message" }).getByText("A private answer.")).toBeVisible();
+  await page.reload();
+  // Reloading leaves the temporary chat, so the page asks for it to be deleted as it unloads. The
+  // browser tooling cannot see a request sent while a page unloads, so the call is recorded in the
+  // page; the server's side of it is covered by the API tests and compose-access-smoke.
+  expect(JSON.parse((await page.evaluate(() => sessionStorage.getItem("left-temporary")))!)).toEqual([{ url: `/api/conversations/${temporary}`, keepalive: true }]);
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await expect.poll(() => events.filter(({ event }) => event === "conversation_started")).toHaveLength(2);
+  const started = events.filter(({ event }) => event === "conversation_started");
+  expect(started[1].properties.session_id).toBe(started[0].properties.session_id);
+  expect(events.filter(({ event }) => event === "session_started")).toHaveLength(1);
+  expect(events.some(({ properties }) => properties.conversation_id === temporary)).toBe(false);
 });
 
 test("native copy measures the rendered answer and code without presentation controls", async ({ context, page }) => {

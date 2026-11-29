@@ -9,9 +9,12 @@ from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
 
 from implicity_api.db import database_url
+from implicity_api.stores.agent_snapshot import discard_agent_records
+from implicity_api.stores.app import delete_temporary_conversations, discard_handoffs
 
 logger = logging.getLogger(__name__)
 SNAPSHOT_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})\.db$")
@@ -35,6 +38,28 @@ def snapshot_directory(database: Path, root: Path | None = None) -> Path:
     return (root or database.parent / "backups") / database.name
 
 
+def _scrub(snapshot: Path) -> None:
+    """Publish only a rebuilt copy without temporary chats.
+
+    A raw copy carries the live file's free pages, and a chat deleted earlier
+    still has its bytes there, so the copy is rebuilt every time.
+    """
+    engine = create_engine(f"sqlite:///{snapshot}")
+    try:
+        tables = set(inspect(engine).get_table_names())
+        removed = []
+        if {"conversations", "messages", "message_specs"} <= tables:
+            removed = delete_temporary_conversations(engine)
+        # Chats waiting for the Agent are already deleted: the list is left out, and the
+        # Agent's mapping of those chats goes too, as for the chats removed above.
+        waiting = discard_handoffs(engine)
+        discard_agent_records(engine, [*removed, *waiting])
+    finally:
+        engine.dispose()
+    with closing(sqlite3.connect(snapshot)) as copy:
+        copy.execute("VACUUM")
+
+
 def backup_database(
     database: Path, directory: Path | None = None, day: date | None = None
 ) -> Path:
@@ -55,6 +80,7 @@ def backup_database(
         ) as source:
             with closing(sqlite3.connect(temp)) as target:
                 source.backup(target)
+        _scrub(temp)
         os.replace(temp, destination)
     finally:
         temp.unlink(missing_ok=True)

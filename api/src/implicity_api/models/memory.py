@@ -34,3 +34,7 @@ class TypingProfile(OwnedRow, Base):
 
 class GuestPattern(OwnedRow, Base):
     __tablename__ = "guest_patterns"
+
+
+class Consent(OwnedRow, Base):
+    __tablename__ = "consent"

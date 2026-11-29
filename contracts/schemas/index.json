@@ -5188,6 +5188,27 @@
           ]
         }
       }
+    },
+    "Consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "memory",
+        "deleted_drafts",
+        "state_inference"
+      ],
+      "properties": {
+        "memory": {
+          "type": "boolean"
+        },
+        "deleted_drafts": {
+          "type": "boolean"
+        },
+        "state_inference": {
+          "type": "boolean"
+        }
+      },
+      "description": "The person's onboarding choices, as sent to and read from /consent."
     }
   },
   "oneOf": [
@@ -5205,6 +5226,9 @@
     },
     {
       "$ref": "#/$defs/ProposalRequest"
+    },
+    {
+      "$ref": "#/$defs/Consent"
     }
   ]
 }

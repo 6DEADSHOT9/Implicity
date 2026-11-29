@@ -5,8 +5,19 @@ import validateEvent from "../../src/contracts/event-validator.js";
 
 test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
 
+// First run is covered in onboarding.spec.ts; these specs start from a person whose choices the server already holds,
+// saved and read back through PUT and GET /consent as the app does.
+test.beforeEach(async ({ context }) => {
+  let saved: unknown = { memory: true, deleted_drafts: true, state_inference: true };
+  await context.route("**/consent", (route) => {
+    if (route.request().method() === "PUT") saved = route.request().postDataJSON();
+    return route.fulfill({ json: saved });
+  });
+});
+
 const first = "550e8400-e29b-41d4-a716-446655440050";
 const second = "550e8400-e29b-41d4-a716-446655440051";
+const temporary = "550e8400-e29b-41d4-a716-446655440052";
 type Sent = { event: string; properties: Record<string, unknown> };
 
 async function watchEvents(context: BrowserContext) {
@@ -142,6 +153,61 @@ test("real typing, reading and clicks become turn and session summaries with onl
   expect(session.properties).toMatchObject({ turns: 1, kinds: [], typing: { burst_count: (turn.properties.typing as { burst_count: number }).burst_count } });
   expectOnlyAllowed(session.properties, "session_summary", sessionKeys);
   for (const privateText of ["Zebra", "quartz", prompt, answer]) expect(JSON.stringify(events)).not.toContain(privateText);
+});
+
+test("a temporary chat sends no action or summary and measures nothing, across idle and a reload; ordinary chats still send both", async ({ context, page }) => {
+  const events = await watchEvents(context);
+  await page.clock.install();
+  await stubChat(page, "An ordinary answer.");
+  await page.route(`**/api/conversations/${temporary}`, (route) => route.request().method() === "DELETE" ? route.fulfill({ status: 204 }) : route.fallback());
+  await page.route("**/api/conversations", (route) => route.request().method() === "POST"
+    ? route.fulfill({ json: { id: temporary, title: "New chat", temporary: true } })
+    : route.fallback());
+  const send = async (text: string) => {
+    await page.getByRole("textbox", { name: "Message" }).click();
+    await page.keyboard.type(text, { delay: 20 });
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("An ordinary answer.").last()).toBeVisible();
+  };
+  await page.goto("/chat.html");
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await send("Ordinary one");
+  await expect.poll(() => named(events, "answer_shown")).toHaveLength(1);
+  // Entering the temporary chat is the first action after the answer, so it ends the ordinary turn.
+  await page.getByRole("button", { name: "Temporary chat" }).click();
+  await expect(page.getByRole("heading", { name: "Temporary chat" })).toBeVisible();
+  await expect.poll(() => named(events, "turn_summary")).toHaveLength(1);
+  await expect.poll(() => named(events, "conversation_ended")).toHaveLength(1);
+  const before = events.length;
+  // What the page has measured for the session: the temporary chat must not change it.
+  const measured = () => page.evaluate(() => [localStorage, sessionStorage].flatMap((store) => Object.keys(store).filter((key) => key.startsWith("implicity.session.record.")).map((key) => JSON.parse(store.getItem(key)!).summary ?? null)));
+  const measuredBefore = await measured();
+  expect(measuredBefore.some((summary) => summary?.typing.keys > 0)).toBe(true);
+  // Typing, sending, reading, moving and clicking inside it, and then a long idle.
+  await send("Temporary private words");
+  await page.mouse.move(40, 40);
+  await page.mouse.move(300, 400);
+  await page.mouse.click(300, 400);
+  await page.clock.fastForward("31:00");
+  await page.waitForTimeout(500);
+  expect(events.slice(before).map(({ event }) => event)).toEqual([]);
+  expect(await measured()).toEqual(measuredBefore);
+  // A reload from inside it leaves it and sends nothing for it.
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "First conversation" })).toBeVisible();
+  await expect.poll(() => named(events, "conversation_started")).toHaveLength(2);
+  expect(events.some(({ properties }) => properties.conversation_id === temporary)).toBe(false);
+  // Ordinary chats still make both summaries, counting only the ordinary turns.
+  await send("Ordinary two");
+  await page.getByRole("button", { name: /Second conversation/ }).click();
+  await expect.poll(() => named(events, "turn_summary")).toHaveLength(2);
+  await page.clock.fastForward("31:00");
+  const turns = () => named(events, "session_summary").reduce((total, { properties }) => total + (properties.turns as number), 0);
+  await expect.poll(turns).toBe(2);
+  expect(named(events, "message_sent")).toHaveLength(2);
+  expect(named(events, "turn_summary").every(({ properties }) => properties.conversation_id === first)).toBe(true);
+  expect(JSON.stringify(events)).not.toContain("Temporary private words");
+  expect(events.some(({ properties }) => properties.conversation_id === temporary)).toBe(false);
 });
 
 // The reading fixture is a 3,000 px answer in a 400 px scroll container, with 2,000 px of room after it.

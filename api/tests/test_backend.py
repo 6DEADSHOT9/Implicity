@@ -50,6 +50,7 @@ TABLES_BY_OWNER = {
         "inferences",
         "typing_profiles",
         "guest_patterns",
+        "consent",
     },
     "app": {
         "conversations",
@@ -61,8 +62,14 @@ TABLES_BY_OWNER = {
         "schedules",
         "workflows",
         "files",
+        "pending_agent_handoffs",
     },
-    "agent": {"agent_sessions", "quota_log", "quota_settings"},
+    "agent": {
+        "agent_sessions",
+        "quota_log",
+        "quota_settings",
+        "pending_hermes_deletions",
+    },
 }
 DECISION = {
     "id": "dec_550e8400-e29b-41d4-a716-446655440003",
@@ -232,11 +239,22 @@ def test_table_ownership_is_keyed_by_owner_and_matches_storage_contract():
     migration_tables = {
         owner: set(tables) for owner, tables in migration["TABLES_BY_OWNER"].items()
     }
-    assert migration_tables["agent"] == TABLES_BY_OWNER["agent"] - {"quota_settings"}
+    assert migration_tables["agent"] == TABLES_BY_OWNER["agent"] - {
+        "quota_settings",
+        "pending_hermes_deletions",
+    }
+    assert migration_tables["memory"] == TABLES_BY_OWNER["memory"] - {"consent"}
+    assert migration_tables["app"] == TABLES_BY_OWNER["app"] - {
+        "pending_agent_handoffs"
+    }
     assert {
-        owner: tables for owner, tables in migration_tables.items() if owner != "agent"
+        owner: tables
+        for owner, tables in migration_tables.items()
+        if owner not in ("agent", "memory", "app")
     } == {
-        owner: tables for owner, tables in TABLES_BY_OWNER.items() if owner != "agent"
+        owner: tables
+        for owner, tables in TABLES_BY_OWNER.items()
+        if owner not in ("agent", "memory", "app")
     }
     quota_settings_migration = runpy.run_path(
         str(API_ROOT / "migrations/versions/0002_agent_quota_settings.py")
@@ -618,3 +636,29 @@ def test_lifespan_catches_up_after_midnight_was_missed(tmp_path, monkeypatch):
         assert copied.wait(timeout=3)
     assert (backup_dir / "2026-11-24.db").exists()
     assert (backup_dir / "2026-11-25.db").exists()
+
+
+def test_a_modules_storage_code_reaches_only_its_own_tables_and_models():
+    """The stores folder is checked like the modules folder: a store importing another
+    module's storage, models or module is a way round the owner-bound store."""
+    stores = SOURCE_ROOT / "stores"
+    shared = {"message_spec"}
+    for path in stores.glob("*.py"):
+        if path.name == "__init__.py":
+            continue
+        owner = path.stem.split("_")[0]
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                for kind in ("stores", "models", "modules"):
+                    prefix = f"implicity_api.{kind}."
+                    if name.startswith(prefix):
+                        other = name[len(prefix) :].split(".")[0]
+                        assert other.split("_")[0] == owner or other in shared, (
+                            f"{path.name} reaches into the {other} {kind}"
+                        )

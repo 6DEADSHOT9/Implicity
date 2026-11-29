@@ -24,6 +24,15 @@ class Message(OwnedRow, Base):
     conversation_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
 
 
+class PendingAgentHandoff(OwnedRow, Base):
+    """A temporary chat already deleted whose cleanup the Agent has not yet accepted.
+
+    Only the conversation id: `data` stays empty.
+    """
+
+    __tablename__ = "pending_agent_handoffs"
+
+
 class MessageSpec(Base):
     __table__ = message_specs
     __tablename__ = message_specs.name

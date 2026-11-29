@@ -1070,4 +1070,56 @@ describe("a temporary chat", () => {
     expect(summaries.length).toBeGreaterThan(0);
     expect(summaries.every(({ typing }) => typing.burst_count === 0 && typing.pause_count === 0)).toBe(true);
   });
+
+  // The ordinary chat's turns and typing are all that is ever counted, whatever the temporary chat does in between.
+  it("across idle and a reload sends no action, turn summary or session summary of its own, and ordinary chats still send both", async () => {
+    const ordinary = (props: { temporary: boolean }) => <BrowserCaptureProvider registry={registry} sessionRequired temporary={props.temporary}><Probe /></BrowserCaptureProvider>;
+    const first = render(ordinary({ temporary: false }));
+    insert(); insert(100);
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    const before = (await sent()).map(({ name }) => name);
+    expect(before).toContain("message_sent");
+    expect(named(await sent(), "turn_summary")).toHaveLength(1);
+    const kept = before.length;
+    first.rerender(ordinary({ temporary: true }));
+    insert(); insert(100); insert(100);
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    pointer("pointermove", document.body, 0, 0);
+    pointer("pointermove", document.body, 30, 40);
+    // Nothing of the temporary chat reached the normal session's record: only its two ordinary keys are in it.
+    const records = [...stored(localStorage), ...stored(sessionStorage)].map(({ summary }) => summary).filter(Boolean);
+    expect(records.reduce((total, summary) => total + summary.typing.keys, 0)).toBe(2);
+    expect(records.every((summary) => summary.turn.pointer.distance === 0 && summary.message.keys === 0)).toBe(true);
+    // Idle while the temporary chat is open: the normal session is not ended by it.
+    act(() => { vi.advanceTimersByTime(idle); });
+    expect((await sent()).length).toBe(kept);
+    // A reload from inside the temporary chat: a fresh page that starts temporary.
+    first.unmount();
+    const reloaded = render(ordinary({ temporary: true }));
+    insert(); insert(100);
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    act(() => { vi.advanceTimersByTime(idle); });
+    expect((await sent()).length).toBe(kept);
+    reloaded.rerender(ordinary({ temporary: false }));
+    insert(); insert(100);
+    press("Send");
+    press("Answer");
+    act(() => { window.dispatchEvent(new Event("pointerdown")); });
+    act(() => { vi.advanceTimersByTime(idle); });
+    const events = await sent();
+    // Two ordinary turns, each sent with its own message, and one session summary or more that count only them.
+    expect(named(events, "message_sent")).toHaveLength(2);
+    expect(named(events, "answer_shown")).toHaveLength(2);
+    expect(named(events, "turn_summary")).toHaveLength(2);
+    const summaries = named(events, "session_summary");
+    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries.reduce((total, summary) => total + summary.turns, 0)).toBe(2);
+    expect(named(events, "turn_summary").every(({ pointer: moved }) => moved.distance_travelled === 0)).toBe(true);
+  });
 });

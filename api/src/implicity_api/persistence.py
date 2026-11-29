@@ -1,9 +1,11 @@
 import json
 from typing import Any
 
-from sqlalchemy import event, select, update
+from sqlalchemy import JSON, event, literal, select, update
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import ColumnClause, TextClause
 from sqlalchemy.sql.schema import Table
@@ -11,10 +13,14 @@ from sqlalchemy.sql.selectable import TableClause
 
 from implicity_api.db import engine as default_engine
 from implicity_api.models.agent import AgentSession
-from implicity_api.models.app import Message, MessageSpec
+from implicity_api.models.app import Conversation, Message, MessageSpec
 from implicity_api.models.engine import Decision
 from implicity_api.models.metadata import METADATA
-from implicity_api.stores.app import delete_unattached_message_specs_before
+from implicity_api.stores.app import (
+    delete_temporary_conversations,
+    delete_unattached_message_specs_before,
+    temporary_conversation_ids,
+)
 
 TABLE_OWNERS = {
     table.name: owner
@@ -128,9 +134,55 @@ class ModuleStore:
             session.flush()
         return rows
 
+    def insert_message(self, row: Message) -> Message:
+        """Insert a message only if its conversation still exists, in one statement.
+
+        A leave can then never slip between the check and the write.
+        """
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns messages")
+        self._validate(row)
+        columns = ("id", "session_id", "conversation_id", "data")
+        values = (
+            literal(row.id),
+            literal(row.session_id),
+            literal(row.conversation_id),
+            literal(row.data, type_=JSON),
+        )
+        statement = (
+            Message.__table__.insert()
+            .from_select(
+                columns,
+                select(*values).where(
+                    select(Conversation.id)
+                    .where(Conversation.id == row.conversation_id)
+                    .exists()
+                ),
+            )
+            .returning(Message.id)
+        )
+        with self._session() as session, session.begin():
+            # Hold the chat while writing (FOR SHARE; a database without row locks
+            # relies on the statement below being atomic). Read the result.
+            held = session.execute(
+                select(Conversation.id)
+                .where(Conversation.id == row.conversation_id)
+                .with_for_update(read=True)
+            ).first()
+            if held is None or session.execute(statement).scalar_one_or_none() is None:
+                raise ValueError("Conversation does not exist")
+        return row
+
     def attach_message_spec(self, message_id: str, spec_id: str) -> str | None:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns message specs")
+        try:
+            return self._attach_message_spec(message_id, spec_id)
+        except StaleDataError:
+            # The chat was left between the read and the write: the message is gone.
+            return "message_missing"
+
+    def _attach_message_spec(self, message_id: str, spec_id: str) -> str | None:
         with self._session() as session, session.begin():
             message = session.get(Message, message_id)
             if message is None:
@@ -163,6 +215,108 @@ class ModuleStore:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns message specs")
         return delete_unattached_message_specs_before(cutoff, self.__engine)
+
+    def update(self, model: type, row_id: str, change: Any) -> bool:
+        """Change an existing row of the module's own table, never create one.
+
+        False when there is no such row, including one deleted while this ran.
+        """
+        _check_model(model, self.__owner)
+        try:
+            with self._session() as session, session.begin():
+                row = session.execute(
+                    select(model).where(model.id == row_id).with_for_update()
+                ).scalar_one_or_none()
+                if row is None:
+                    return False
+                change(row)
+                session.flush()
+        except StaleDataError:
+            return False
+        return True
+
+    def delete(
+        self, model: type, row_id: str, expected: dict | None = None
+    ) -> dict | None:
+        """Delete one row of the module's own table; its data, or None if none.
+
+        With `expected`, only a row still holding exactly that data goes, so a row
+        that changed since it was read is left for the next attempt.
+        """
+        _check_model(model, self.__owner)
+        if expected is None:
+            with self._session() as session, session.begin():
+                return session.execute(
+                    sa_delete(model).where(model.id == row_id).returning(model.data)
+                ).scalar_one_or_none()
+        try:
+            with self._session() as session, session.begin():
+                row = session.get(model, row_id, with_for_update=True)
+                if row is None or row.data != expected:
+                    return None
+                data = row.data
+                # The statement names the revision it read, so a change that landed
+                # after this read (SQLite takes no row lock) makes it match nothing.
+                session.delete(row)
+                session.flush()
+                return data
+        except StaleDataError:
+            return None
+
+    def move(self, source: type, target: type, row_id: str, merge: Any) -> bool:
+        """Move one row's data into another table of the module, in one transaction.
+
+        The first statement deletes the source row and returns the data it held at
+        that moment, so a write that landed earlier is in what moves and one that
+        comes later finds no row (SQLite takes the write lock here, PostgreSQL the
+        row lock). `merge(source data, existing target data or None)` gives what the
+        target row holds afterwards. A stop at any point leaves the data in one place,
+        two moves of one row serialise, and any storage failure is raised. True when
+        this call moved it; False when there was nothing to move.
+        """
+        _check_model(source, self.__owner)
+        _check_model(target, self.__owner)
+        with self._session() as session, session.begin():
+            moved = session.execute(
+                sa_delete(source).where(source.id == row_id).returning(source.data)
+            ).scalar_one_or_none()
+            if moved is None:
+                return False
+            existing = session.execute(
+                select(target).where(target.id == row_id).with_for_update()
+            ).scalar_one_or_none()
+            data = merge(moved, existing.data if existing else None)
+            if existing is None:
+                session.add(target(id=row_id, session_id=None, data=data))
+            else:
+                existing.data = data
+            session.flush()
+        return True
+
+    def temporary_conversation_ids(
+        self, *, conversation_ids: list[str] | None = None, before: str | None = None
+    ) -> list[str]:
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns conversations")
+        return temporary_conversation_ids(
+            self.__engine, conversation_ids=conversation_ids, before=before
+        )
+
+    def delete_temporary_conversations(
+        self,
+        *,
+        conversation_ids: list[str] | None = None,
+        before: str | None = None,
+        hand_off: list[str] | None = None,
+    ) -> list[str]:
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns conversations")
+        return delete_temporary_conversations(
+            self.__engine,
+            conversation_ids=conversation_ids,
+            before=before,
+            hand_off=hand_off,
+        )
 
     def _validate(self, row: Any) -> None:
         model = type(row)
