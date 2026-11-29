@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import JSON, Column, MetaData, String, Table, delete, select
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from implicity_api.db import engine
 from implicity_api.models.message_spec import message_specs
@@ -42,6 +42,15 @@ def discard_unattached_message_specs() -> int:
     return delete_unattached_message_specs_before(expiry_cutoff())
 
 
+def begin_write(connection: Connection) -> None:
+    """Take the write lock before reading, so a leave and a write are ordered.
+
+    shortcut: SQLite only; revisit if the database moves to another kind of server.
+    """
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def temporary_chat_cutoff(now: datetime | None = None) -> str:
     return ((now or datetime.now(timezone.utc)) - TEMPORARY_CHAT_RETENTION).isoformat()
 
@@ -58,6 +67,7 @@ def delete_temporary_conversations(
     Ordinary chats are never touched.
     """
     with bind.begin() as connection:
+        begin_write(connection)
         rows = connection.execute(select(_conversations.c.id, _conversations.c.data))
         ids = [
             row.id

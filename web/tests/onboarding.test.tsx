@@ -2,14 +2,15 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import schema from "../../contracts/schemas/index.json" with { type: "json" };
+import type { Consent } from "../src/contracts/generated";
 import { FirstRun } from "../src/onboarding";
 
 const app = <p>The chat</p>;
 const interactive = "button, input, select, textarea, a[href], summary, [tabindex], [contenteditable]:not([contenteditable=false]), [role=textbox], [role=combobox], [role=radio], [role=checkbox], [role=slider], [role=spinbutton]";
 
 // The server keeps the one answer, so every browser reads it from there (GET and PUT /consent).
-type Choices = { memory: boolean; deleted_drafts: boolean; state_inference: boolean };
-let saved: Choices | undefined;
+let saved: Consent | undefined;
 let puts: unknown[];
 let failures: { get?: "network" | 500; put?: "network" | 500 };
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -24,7 +25,7 @@ beforeEach(() => {
     const failure = method === "PUT" ? failures.put : failures.get;
     if (failure === "network") throw new TypeError("Failed to fetch");
     if (failure === 500) return reply({ detail: "broken" }, 500);
-    if (method === "PUT") { puts.push(JSON.parse(String(init!.body))); saved = puts.at(-1) as Choices; return reply(saved); }
+    if (method === "PUT") { puts.push(JSON.parse(String(init!.body))); saved = puts.at(-1) as Consent; return reply(saved); }
     return saved ? reply(saved) : reply({ detail: "Consent has not been given" }, 404);
   }));
 });
@@ -63,6 +64,8 @@ describe("first run", () => {
     await user.click(screen.getByRole("button", { name: "Start" }));
     expect(await screen.findByText("The chat")).toBeTruthy();
     expect(puts).toEqual([{ memory: true, deleted_drafts: false, state_inference: true }]);
+    // What is sent has exactly the shape of the shared Consent schema.
+    expect(Object.keys(puts[0] as object).sort()).toEqual([...schema.$defs.Consent.required].sort());
     // Nothing is kept in this browser: a different browser has empty storage and reads the server.
     expect(localStorage.length).toBe(0);
     unmount();

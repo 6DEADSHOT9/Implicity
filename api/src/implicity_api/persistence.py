@@ -1,9 +1,10 @@
 import json
 from typing import Any
 
-from sqlalchemy import event, select, update
+from sqlalchemy import JSON, event, literal, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import ColumnClause, TextClause
 from sqlalchemy.sql.schema import Table
@@ -11,7 +12,7 @@ from sqlalchemy.sql.selectable import TableClause
 
 from implicity_api.db import engine as default_engine
 from implicity_api.models.agent import AgentSession
-from implicity_api.models.app import Message, MessageSpec
+from implicity_api.models.app import Conversation, Message, MessageSpec
 from implicity_api.models.engine import Decision
 from implicity_api.models.metadata import METADATA
 from implicity_api.stores.app import (
@@ -131,9 +132,44 @@ class ModuleStore:
             session.flush()
         return rows
 
+    def insert_message(self, row: Message) -> Message:
+        """Insert a message only if its conversation still exists, in one statement.
+
+        A leave can then never slip between the check and the write.
+        """
+        if self.__owner != "app":
+            raise PermissionError("Only the app store owns messages")
+        self._validate(row)
+        columns = ("id", "session_id", "conversation_id", "data")
+        values = (
+            literal(row.id),
+            literal(row.session_id),
+            literal(row.conversation_id),
+            literal(row.data, type_=JSON),
+        )
+        statement = Message.__table__.insert().from_select(
+            columns,
+            select(*values).where(
+                select(Conversation.id)
+                .where(Conversation.id == row.conversation_id)
+                .exists()
+            ),
+        )
+        with self._session() as session, session.begin():
+            if session.execute(statement).rowcount != 1:
+                raise ValueError("Conversation does not exist")
+        return row
+
     def attach_message_spec(self, message_id: str, spec_id: str) -> str | None:
         if self.__owner != "app":
             raise PermissionError("Only the app store owns message specs")
+        try:
+            return self._attach_message_spec(message_id, spec_id)
+        except StaleDataError:
+            # The chat was left between the read and the write: the message is gone.
+            return "message_missing"
+
+    def _attach_message_spec(self, message_id: str, spec_id: str) -> str | None:
         with self._session() as session, session.begin():
             message = session.get(Message, message_id)
             if message is None:

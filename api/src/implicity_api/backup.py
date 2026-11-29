@@ -9,9 +9,11 @@ from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
 
 from implicity_api.db import database_url
+from implicity_api.stores.app import delete_temporary_conversations
 
 logger = logging.getLogger(__name__)
 SNAPSHOT_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})\.db$")
@@ -35,6 +37,22 @@ def snapshot_directory(database: Path, root: Path | None = None) -> Path:
     return (root or database.parent / "backups") / database.name
 
 
+def _drop_temporary_chats(snapshot: Path) -> None:
+    """A temporary chat is deleted when left, so no snapshot may bring it back."""
+    engine = create_engine(f"sqlite:///{snapshot}")
+    try:
+        tables = set(inspect(engine).get_table_names())
+        if not {"conversations", "messages", "message_specs"} <= tables:
+            return
+        removed = delete_temporary_conversations(engine)
+    finally:
+        engine.dispose()
+    if removed:
+        # Deleted rows stay readable in free pages until the file is rebuilt.
+        with closing(sqlite3.connect(snapshot)) as copy:
+            copy.execute("VACUUM")
+
+
 def backup_database(
     database: Path, directory: Path | None = None, day: date | None = None
 ) -> Path:
@@ -55,6 +73,7 @@ def backup_database(
         ) as source:
             with closing(sqlite3.connect(temp)) as target:
                 source.backup(target)
+        _drop_temporary_chats(temp)
         os.replace(temp, destination)
     finally:
         temp.unlink(missing_ok=True)

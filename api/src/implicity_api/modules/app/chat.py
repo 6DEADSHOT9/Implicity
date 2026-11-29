@@ -57,9 +57,12 @@ def save_message(
     session_id = str(UUID(session_id))
     if role not in {"user", "assistant"}:
         raise ValueError("Invalid message role")
-    if app_store.get(Conversation, conversation_id) is None:
+    conversation = app_store.get(Conversation, conversation_id)
+    if conversation is None:
         raise ValueError("Conversation does not exist")
-    return app_store.insert(
+    # The marker never changes after creation. Whether the chat still exists is decided
+    # by the write itself, so a leave cannot slip in between.
+    return app_store.insert_message(
         Message(
             id=str(uuid4()),
             session_id=session_id,
@@ -68,6 +71,7 @@ def save_message(
                 "role": role,
                 "content": content,
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                **({"temporary": True} if conversation.data.get("temporary") else {}),
             },
         )
     )

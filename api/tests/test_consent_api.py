@@ -96,3 +96,47 @@ def test_the_migration_creates_the_consent_table(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{database}")
     assert "consent" in inspect(engine).get_table_names()
     engine.dispose()
+
+
+def test_consent_has_one_shared_schema_with_the_three_required_booleans():
+    import json
+    from importlib.resources import files
+
+    from implicity_contracts.generated import Consent
+
+    schema = json.loads(
+        files("implicity_contracts").joinpath("schema.json").read_text()
+    )["$defs"]["Consent"]
+    assert sorted(schema["required"]) == sorted(ALL_ON)
+    assert schema["additionalProperties"] is False
+    assert all(schema["properties"][name] == {"type": "boolean"} for name in ALL_ON)
+    # The generated binding is what the memory module checks bodies with.
+    assert Consent.model_validate(ALL_ON).model_dump() == ALL_ON
+
+
+def test_bodies_are_checked_against_the_shared_schema_through_the_public_api(
+    tmp_path,
+):
+    import json
+    from importlib.resources import files
+
+    from jsonschema import Draft202012Validator
+
+    schema = json.loads(
+        files("implicity_contracts").joinpath("schema.json").read_text()
+    )
+    check = Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/Consent"})
+    bodies = [
+        ALL_ON,
+        {"memory": False, "deleted_drafts": False, "state_inference": False},
+        {"memory": True},
+        {**ALL_ON, "extra": True},
+        {**ALL_ON, "memory": None},
+        {**ALL_ON, "state_inference": "true"},
+    ]
+    with TestClient(make_app(tmp_path)) as client:
+        for body in bodies:
+            accepted = client.put("/consent", json=body).status_code == 200
+            assert accepted == check.is_valid(body), body
+        # What the API returns is itself a valid Consent.
+        assert check.is_valid(client.get("/consent").json())

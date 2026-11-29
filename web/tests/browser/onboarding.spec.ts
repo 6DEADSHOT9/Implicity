@@ -1,10 +1,10 @@
+import type { Consent } from "../../src/contracts/generated";
 import { expect, test, type BrowserContext } from "@playwright/test";
 
-type Choices = { memory: boolean; deleted_drafts: boolean; state_inference: boolean };
 
 // The server keeps the one answer; both browsers below talk to the same one.
 function consentServer() {
-  const server = { saved: undefined as Choices | undefined, puts: 0, failNextPut: false };
+  const server = { saved: undefined as Consent | undefined, puts: 0, failNextPut: false };
   return { server, install: async (context: BrowserContext) => {
     await context.route("**/consent", (route) => {
       if (route.request().method() === "PUT") {

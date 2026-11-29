@@ -1,6 +1,6 @@
 // Generated from contracts/schemas; run make contracts-generate.
-// schema-sha256: 2b93e4115e5ecebae93b018a1f3d73a59e316958dd45a28c3a4b7356d9e47887
-export type HttpsImplicityLocalContracts = Event | Proposal | Decision | Spec | ProposalRequest;
+// schema-sha256: 411749a3d2c88bde11192b8b243c9dd5a31d5801888668411cc20d42363fb456
+export type HttpsImplicityLocalContracts = Event | Proposal | Decision | Spec | ProposalRequest | Consent;
 export type Event =
   | Action_SessionStarted
   | Action_SessionEnded
@@ -887,4 +887,12 @@ export interface ProposalRequest {
   };
   change_policy: "automatic" | "proposed";
   type: "look" | "widget" | "workflow" | "kind" | "schedule" | "dimension";
+}
+/**
+ * The person's onboarding choices, as sent to and read from /consent.
+ */
+export interface Consent {
+  memory: boolean;
+  deleted_drafts: boolean;
+  state_inference: boolean;
 }

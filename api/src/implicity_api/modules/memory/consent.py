@@ -1,25 +1,23 @@
+from implicity_contracts.generated import Consent as ConsentChoices
+from pydantic import ValidationError
+
 from implicity_api.models.memory import Consent
 
-CHOICES = ("memory", "deleted_drafts", "state_inference")
 ROW_ID = "onboarding"
 
 
 def get_consent(memory_store) -> dict | None:
     row = memory_store.get(Consent, ROW_ID)
-    return None if row is None else {name: row.data[name] for name in CHOICES}
+    return None if row is None else ConsentChoices.model_validate(row.data).model_dump()
 
 
 def put_consent(memory_store, body) -> dict:
-    """Save the person's one answer. Exactly the three choices, each a boolean."""
-    if (
-        not isinstance(body, dict)
-        or set(body) != set(CHOICES)
-        or not all(isinstance(body[name], bool) for name in CHOICES)
-    ):
+    """Save the person's one answer, checked against the shared Consent schema."""
+    try:
+        choices = ConsentChoices.model_validate(body).model_dump()
+    except ValidationError as error:
         raise ValueError(
             "Consent is memory, deleted_drafts and state_inference, each true or false"
-        )
-    memory_store.put(
-        Consent(id=ROW_ID, session_id=None, data={name: body[name] for name in CHOICES})
-    )
-    return {name: body[name] for name in CHOICES}
+        ) from error
+    memory_store.put(Consent(id=ROW_ID, session_id=None, data=choices))
+    return choices

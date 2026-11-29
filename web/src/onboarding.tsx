@@ -3,8 +3,8 @@ import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "./components/ui/card";
 import { Label } from "./components/ui/label";
 import { Switch } from "./components/ui/switch";
+import type { Consent } from "./contracts/generated";
 
-export type Consent = { memory: boolean; deleted_drafts: boolean; state_inference: boolean };
 const switches: { id: keyof Consent; label: string; line: string }[] = [
   { id: "memory", label: "Memory", line: "Remember what matters from your chats, so answers fit you." },
   { id: "deleted_drafts", label: "Deleted drafts", line: "Read the messages you start and then delete, to understand what you were reaching for. Their text is sent to the remote model with that turn." },
