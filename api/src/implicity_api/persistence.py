@@ -4,7 +4,6 @@ from typing import Any
 from sqlalchemy import JSON, event, literal, select, update
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
@@ -267,40 +266,32 @@ class ModuleStore:
     def move(self, source: type, target: type, row_id: str, merge: Any) -> bool:
         """Move one row's data into another table of the module, in one transaction.
 
-        `merge(source data, existing target data or None)` gives the data the target
-        row holds afterwards; the source row is gone in the same commit. A stop at any
-        point leaves the data in one place, and two moves of one row serialise: the
-        loser finds nothing to move. True when this call moved it.
+        The first statement deletes the source row and returns the data it held at
+        that moment, so a write that landed earlier is in what moves and one that
+        comes later finds no row (SQLite takes the write lock here, PostgreSQL the
+        row lock). `merge(source data, existing target data or None)` gives what the
+        target row holds afterwards. A stop at any point leaves the data in one place,
+        two moves of one row serialise, and any storage failure is raised. True when
+        this call moved it; False when there was nothing to move.
         """
         _check_model(source, self.__owner)
         _check_model(target, self.__owner)
-        for attempt in range(3):
-            try:
-                with self._session() as session, session.begin():
-                    moved = session.execute(
-                        select(source).where(source.id == row_id).with_for_update()
-                    ).scalar_one_or_none()
-                    if moved is None:
-                        # Another handoff took it: its commit moved and removed it.
-                        return False
-                    existing = session.execute(
-                        select(target).where(target.id == row_id).with_for_update()
-                    ).scalar_one_or_none()
-                    data = merge(moved.data, existing.data if existing else None)
-                    if existing is None:
-                        session.add(target(id=row_id, session_id=None, data=data))
-                    else:
-                        existing.data = data
-                    session.delete(moved)
-                    session.flush()
-                return True
-            except (StaleDataError, IntegrityError):
-                # A competing handoff may have committed between our reads and writes
-                # (SQLite takes no row locks): look again. If the source is still there
-                # afterwards the failure was real, and the last attempt reports it.
-                if attempt == 2:
-                    raise
-        return False
+        with self._session() as session, session.begin():
+            moved = session.execute(
+                sa_delete(source).where(source.id == row_id).returning(source.data)
+            ).scalar_one_or_none()
+            if moved is None:
+                return False
+            existing = session.execute(
+                select(target).where(target.id == row_id).with_for_update()
+            ).scalar_one_or_none()
+            data = merge(moved, existing.data if existing else None)
+            if existing is None:
+                session.add(target(id=row_id, session_id=None, data=data))
+            else:
+                existing.data = data
+            session.flush()
+        return True
 
     def temporary_conversation_ids(
         self, *, conversation_ids: list[str] | None = None, before: str | None = None

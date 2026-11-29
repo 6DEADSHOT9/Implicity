@@ -102,9 +102,16 @@ runs, until Hermes confirms or says the session is gone. While a turn is running
 delete its session (409), so a chat left during a turn is deleted at the first retry after that turn
 has ended. Your ordinary chats are never touched. What this guarantees: while the app runs and
 Hermes is reachable, a chat left with no turn running is deleted from Hermes at once, and one left
-during a turn at the next start or the next daily cleanup, so up to a day later. Nothing is promised
-while Hermes is unreachable, and the bytes are only gone from Hermes's database file when Hermes
-reuses its free space. How a cut-off turn behaves is checked against a stand-in built from
+during a turn at the next start or the next daily cleanup, so up to a day later. A chat left, or a browser closed, while a turn is
+being started is covered too: Hermes starts the turn before it sends the response headers that name
+its session, and the Agent waits up to five seconds for them even when the browser has gone. The
+one gap is the app itself stopping in the few milliseconds between Hermes starting a temporary
+turn and sending those headers. Hermes's Responses API accepts no session id from the client (only
+its separate session API does, and that stream does not carry the tool results the app shows), and
+cannot list sessions by chat, so that one turn's session is not recorded and stays in Hermes until
+Hermes's own clean-up (off by default) or you delete it. Nothing is promised while Hermes is
+unreachable, and the bytes are only gone from Hermes's database file when Hermes reuses its free
+space. How a cut-off turn behaves is checked against a stand-in built from
 Hermes's source, not against a real model turn. Backups never contain a temporary chat or its Agent mapping.
 
 PostHog serves plain HTTP only on a loopback-bound port; its secure redirect and

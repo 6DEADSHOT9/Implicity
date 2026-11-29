@@ -483,3 +483,43 @@ def test_an_id_written_just_before_the_delete_statement_is_not_lost(tmp_path):
     assert store.get(PendingDeletion, conversation_id).data == {
         "hermes_session_ids": ["a", "b"]
     }
+
+
+def test_an_id_recorded_while_the_mapping_moves_goes_with_it(stores):
+    """A session id written just before the move takes the mapping goes with it."""
+    from implicity_api.models.agent import AgentSession, PendingDeletion
+    from implicity_api.modules.agent import HermesAgent
+    from sqlalchemy import event
+
+    bind, _, _ = stores
+    agent_store = create_store("agent", bind)
+    agent = HermesAgent(agent_store, "http://127.0.0.1:9", "test-key")
+    conversation_id = "550e8400-e29b-41d4-a716-446655441100"
+    agent_store.put(
+        AgentSession(
+            id=conversation_id,
+            session_id=conversation_id,
+            data={"hermes_session_ids": ["a"]},
+            instructions=None,
+        )
+    )
+    other = create_store("agent", create_engine(bind.url.render_as_string(False)))
+    fired = []
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def record_in_between(_connection, _cursor, text, *_rest):
+        # After the move has started and before it writes the pending record.
+        if not fired and text.lstrip().upper().startswith("DELETE FROM AGENT_SESSIONS"):
+            fired.append(True)
+            other.update(
+                AgentSession,
+                conversation_id,
+                lambda row: setattr(row, "data", {"hermes_session_ids": ["a", "b"]}),
+            )
+
+    assert agent.delete_conversation(conversation_id) is False
+    assert fired
+    assert agent_store.get(AgentSession, conversation_id) is None
+    assert agent_store.get(PendingDeletion, conversation_id).data == {
+        "hermes_session_ids": ["a", "b"]
+    }

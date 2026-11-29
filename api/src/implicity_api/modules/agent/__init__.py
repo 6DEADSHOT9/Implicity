@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -35,6 +35,10 @@ SKILLS = frozenset(
     }
 )
 _SETTINGS_ID = "default"
+# Hermes starts a turn before it sends the response headers that name its session. A
+# disconnect in that gap waits this long for them, to record the session; if they do
+# not come, that turn's session is left to Hermes (README, Temporary chat).
+HEADERS_WAIT_SECONDS = 5
 TurnType = Literal["chat", "background"]
 
 
@@ -296,6 +300,54 @@ class HermesAgent:
         # Only the record that was read goes: an id added since waits for the next try.
         self._store.delete(PendingDeletion, conversation_id, expected=pending.data)
         return self._store.get(PendingDeletion, conversation_id) is None
+
+    @asynccontextmanager
+    async def _open_turn(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        conversation_id: str,
+        temporary: bool,
+    ) -> AsyncIterator[httpx.Response]:
+        """Open the response stream, and never walk away from a temporary turn blind.
+
+        Hermes has started the turn before its headers name the session, so a
+        disconnect while waiting for them keeps waiting (bounded) and records it.
+        """
+        request = client.build_request(
+            "POST", f"{self._base_url}/v1/responses", headers=headers, json=payload
+        )
+        opening = asyncio.ensure_future(client.send(request, stream=True))
+        try:
+            response = await asyncio.shield(opening)
+        except BaseException:
+            if temporary:
+                await self._record_opened_session(conversation_id, opening)
+            else:
+                opening.cancel()
+            raise
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+    async def _record_opened_session(
+        self, conversation_id: str, opening: asyncio.Future
+    ) -> None:
+        try:
+            response = await asyncio.wait_for(
+                asyncio.shield(opening), HEADERS_WAIT_SECONDS
+            )
+        except BaseException:
+            opening.cancel()
+            return
+        try:
+            self._remember_session(
+                conversation_id, response.headers.get("x-hermes-session-id")
+            )
+        finally:
+            await response.aclose()
 
     def _remember_session(self, conversation_id: str, session_id: str | None) -> None:
         """Keep a temporary turn's session id, on its row if there is one, else on the
@@ -559,11 +611,8 @@ class HermesAgent:
 
         try:
             async with httpx.AsyncClient(timeout=None) as client:
-                async with client.stream(
-                    "POST",
-                    f"{self._base_url}/v1/responses",
-                    headers=headers,
-                    json=payload,
+                async with self._open_turn(
+                    client, headers, payload, conversation_id, temporary
                 ) as response:
                     response.raise_for_status()
                     if temporary:

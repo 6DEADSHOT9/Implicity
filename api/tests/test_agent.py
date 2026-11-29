@@ -3,7 +3,7 @@ import json
 import socket
 import threading
 import time
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -1165,6 +1165,13 @@ def _pending(store, conversation_id):
     return None if row is None else row.data
 
 
+async def _until(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert predicate()
+
+
 def _wait_for(predicate, timeout=5):
     deadline = time.monotonic() + timeout
     while not predicate() and time.monotonic() < deadline:
@@ -1351,6 +1358,82 @@ def test_leaving_during_a_turn_leaves_nothing_in_hermes_once_it_is_deleted(
     assert hermes.state.running == set()
     assert _pending(store, conversation_id) is None
     assert store.get(AgentSession, control) is not None
+
+
+@pytest.mark.parametrize("order", ["disconnect first", "leave first"])
+def test_a_disconnect_before_hermes_sends_its_headers_still_clears_the_session(
+    hermes_sessions, tmp_path, order
+):
+    hermes = hermes_sessions
+    store = create_store("agent", _engine(tmp_path))
+    agent = HermesAgent(store, hermes.url, "test-key")
+    conversation_id = "550e8400-e29b-41d4-a716-446655440950"
+    agent.start_conversation(conversation_id, temporary=True)
+
+    def serve_and_disconnect():
+        async def main():
+            async def turn():
+                message = UserMessage("hold-start")
+                return [part async for part in agent.send(conversation_id, message)]
+
+            task = asyncio.ensure_future(turn())
+            await _until(lambda: len(hermes.calls) == 1)
+            # The request is with Hermes, which has started the turn but not answered.
+            if order == "leave first":
+                await asyncio.to_thread(agent.delete_conversation, conversation_id)
+            # The downstream chat stream closes.
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+        asyncio.run(main())
+
+    thread = threading.Thread(target=serve_and_disconnect)
+    thread.start()
+    # Hermes's headers (and so the session it chose) arrive after the disconnect.
+    threading.Timer(0.5, hermes.gates["start"].set).start()
+    thread.join(timeout=15)
+    assert not thread.is_alive()
+    if order == "disconnect first":
+        # The session was recorded on the mapping, so the leave finds it and, the turn
+        # being over, deletes it at once.
+        assert _sessions(store, conversation_id) == ["hermes-1"]
+        assert agent.delete_conversation(conversation_id) is True
+    else:
+        # It was recorded on the pending record the leave had already made.
+        assert _sessions(store, conversation_id) == ["hermes-1"]
+        assert agent.retry_pending_deletions() == 1
+    assert store.get(AgentSession, conversation_id) is None
+    assert hermes.state.live == set()
+    assert _pending(store, conversation_id) is None
+
+
+def test_the_wait_for_hermes_headers_is_bounded(hermes_sessions, tmp_path, monkeypatch):
+    hermes = hermes_sessions
+    monkeypatch.setattr(agent_module, "HEADERS_WAIT_SECONDS", 0.3)
+    store = create_store("agent", _engine(tmp_path))
+    agent = HermesAgent(store, hermes.url, "test-key")
+    conversation_id = "550e8400-e29b-41d4-a716-446655440951"
+    agent.start_conversation(conversation_id, temporary=True)
+
+    async def main():
+        async def turn():
+            return [
+                part
+                async for part in agent.send(conversation_id, UserMessage("hold-start"))
+            ]
+
+        task = asyncio.ensure_future(turn())
+        await _until(lambda: len(hermes.calls) == 1)
+        started = time.monotonic()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        return time.monotonic() - started
+
+    # Headers that never come do not hold the disconnect for long: this is the limit.
+    assert asyncio.run(main()) < 2
+    hermes.gates["start"].set()
 
 
 def test_an_id_write_updates_existing_rows_only(tmp_path):
