@@ -8,7 +8,7 @@ and **Act** (what it does for them).
 
 ## Status
 
-Stage 1, foundation. Three spikes run before any other work: see `docs/spikes`.
+Stage 1, foundation: the chat, the component gallery, behaviour capture and the adaptive engine, with no adaptation of the product itself yet (`docs/stage-1-spec.md`).
 
 ## Start here
 
@@ -17,16 +17,57 @@ Stage 1, foundation. Three spikes run before any other work: see `docs/spikes`.
 - `docs/adr/`: the decisions that are hard to reverse, and why they were made.
 - `docs/architecture.md`: the agreed design.
 - `docs/contracts.md`: the exact shapes the build is written against.
-- `docs/components.md`: the 35 components, their sources and the design tokens.
+- `docs/components.md`: the 39 components, their sources and the design tokens.
 - `docs/stage-1-spec.md`: the Stage 1 goal, spikes and tickets.
 - `docs/spikes/`: the three spike briefs.
 
 ## Requirements
 
-16 GB of RAM minimum, 32 GB comfortable. Docker Engine 28.3.3 or newer (or a Docker Desktop that
-ships it): older engines let other hosts on the same network segment, or after a firewalld
-reload on Linux, reach ports published on `127.0.0.1`, which the passcode rule below relies
-on not happening.
+- **Machine:** 16 GB of RAM minimum, 32 GB comfortable. Setup checks this first and stops with a
+  clear message if the machine has less.
+- **Docker:** Docker Engine 28.3.3 or newer (or a Docker Desktop that ships it): older engines
+  let other hosts on the same network segment, or after a firewalld reload on Linux, reach ports
+  published on `127.0.0.1`, which the passcode rule below relies on not happening. Docker must be
+  running, with room for about 10 GB of images.
+- **Tools on the host:** `git`, `make`, [uv](https://docs.astral.sh/uv/) 0.11.25 and Node.js 26.13.1
+  (see `.node-version`). `make install` fetches the pinned Python, pnpm and browser.
+- **A Codex subscription:** every model call goes through Hermes, which signs in to it. Only you can
+  do that sign-in.
+- **Free ports on this machine:** 5173 (app), 18000 (PostHog) and 18642 (Hermes); change them in `.env`
+  (`WEB_PORT`, `POSTHOG_PORT`, `HERMES_PORT`).
+
+## Setup
+
+From a fresh clone:
+
+1. `make setup`. It checks the memory, installs the workspaces, creates `.env` with generated
+   secrets, starts the whole stack with Docker Compose, applies the migrations, registers Implicity's
+   tool server with Hermes and checks the sign-ins. The first start pulls the images and lets
+   PostHog build its databases, which can take 15 minutes or more. It is safe to re-run.
+2. It stops at PostHog's one-time setup and prints its address (`http://127.0.0.1:18000`). Create your
+   account there, create a personal API key with the scopes printed, put it in `.env` as
+   `POSTHOG_PERSONAL_API_KEY`, and run `make setup` again.
+3. It then stops until Hermes is signed in to Codex. Run
+   `docker compose exec hermes hermes auth add openai-codex --type oauth`, finish the sign-in, and run
+   `make setup` once more. It ends with `Hermes Codex sign-in: present`.
+4. Open <http://localhost:5173/chat.html> for the chat and <http://localhost:5173/> for the component
+   gallery. `make down` stops the stack and keeps its data.
+
+`make acceptance` checks that all of this works. It clones the repository fresh, runs the steps above
+(creating the PostHog key itself) in its own Compose project on free ports, and runs the five checks
+of the Stage 1 spec:
+
+| Check | How it is proved |
+| --- | --- |
+| One command brings the whole system up | `make setup` on the fresh clone leaves every service healthy; a second run changes nothing |
+| A chat works through Hermes on Codex | a real turn, then a turn where the model calls the Render tool |
+| The gallery shows all 39 skeletons in three looks, on desktop and tablet | Playwright, six runs of the gallery |
+| Behaviour events reach PostHog with no message content | a real chat in a browser, then the stack's own PostHog queried for typed text, a file name and the answer |
+| The engine demo adapts one setting from canned counts, with Undo | Playwright drives the real demo |
+
+The second check needs you: until Hermes is signed in to Codex it reports `NEEDS A PERSON` and the exact
+command to run, leaves the stack up, and exits with 3. After you sign in, `make acceptance-stack` runs
+checks 2 to 5 against that stack.
 
 ## Development
 
