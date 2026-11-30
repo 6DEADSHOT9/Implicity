@@ -634,6 +634,7 @@ def retained(
 ):
     directory = tmp_path / name
     directory.mkdir()
+    (directory / "compose.yaml").write_text(FIXTURE)
     (directory / ".env.example").write_text("")
     (directory / ".env").write_text(f"COMPOSE_PROJECT_NAME={project}\n")
     stack = acceptance.Stack(directory, project)
@@ -1203,6 +1204,70 @@ def test_a_volume_recreated_in_the_same_second_is_still_not_this_runs(
             + ["--label", f"com.docker.compose.project={name}"],
             check=True, capture_output=True,
         )  # fmt: skip
+        attempted = spy(monkeypatch)
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 1 and volume in text, text
+        assert not removal_attempted(attempted)
+        assert (
+            volume
+            in subprocess.run(
+                ["docker", "volume", "ls", "-q"], capture_output=True, text=True
+            ).stdout
+        )
+    finally:
+        tear_down(name, a)
+        subprocess.run(["docker", "volume", "rm", f"{name}_data"], capture_output=True)
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_the_names_teardown_could_remove_follow_the_compose_configuration(tmp_path):
+    directory = tmp_path / "a"
+    project_dir(directory, "acc-test-names")
+    (directory / "compose.yaml").write_text(
+        """
+name: names
+services:
+  main:
+    image: postgres:15.12-alpine
+    volumes: [plain:/a, renamed:/b, outside:/c]
+  optional:
+    image: postgres:15.12-alpine
+    profiles: [extra]
+    volumes: [only-with-profile:/d]
+volumes:
+  plain: {}
+  renamed: {name: chosen-name}
+  outside: {external: true}
+  only-with-profile: {}
+"""
+    )
+    stack = acceptance.Stack(directory, "acc-test-names")
+    declared = stack._declared()
+    assert declared["volume"] == {
+        "acc-test-names_plain",
+        "chosen-name",
+        "acc-test-names_only-with-profile",
+    }  # the external volume is never removed by `down`
+    assert "acc-test-names_default" in declared["network"]
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_a_same_name_volume_with_no_labels_at_all_is_refused_and_survives(
+    tmp_path, monkeypatch
+):
+    # `down --volumes` removes volumes by the names in the Compose file, so the check has to
+    # cover those names, not only the volumes that carry the project label.
+    name = f"acc-test-bare-{uuid.uuid4().hex[:6]}"
+    a = tmp_path / "a"
+    try:
+        owner = owner_stack(a, name)
+        volume = f"{name}_data"
+        saved = (a / ".acceptance-owner").read_text()
+        owner.compose("down", "--volumes", "--remove-orphans")
+        subprocess.run(  # an independent local volume: no project label, no token, no labels
+            ["docker", "volume", "create", volume], check=True, capture_output=True
+        )
+        (a / ".acceptance-owner").write_text(saved)
         attempted = spy(monkeypatch)
         code, text = acceptance.teardown_here(a, {})
         assert code == 1 and volume in text, text

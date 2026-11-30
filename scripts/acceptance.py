@@ -303,18 +303,37 @@ class Stack:
             "env_file": os.path.realpath(self.directory / ".env"),
         }
 
+    def _declared(self) -> dict[str, set[str]]:
+        """The volume and network names `down` could remove: the project's own and every name the
+        Compose configuration gives, whatever the project label says. Raises if Compose cannot say."""
+        shown = subprocess.run(  # read-only, so it does not go through `compose`
+            self._compose_args("--profile", "*", "config", "--format", "json"),
+            cwd=self.directory, env=self.env, text=True, capture_output=True,
+        )  # fmt: skip
+        if shown.returncode:
+            raise RuntimeError(f"compose cannot name the project's resources: {shown.stderr.strip()}")
+        config = json.loads(shown.stdout)
+        names: dict[str, set[str]] = {"volume": set(), "network": set()}
+        for kind, section in (("volume", "volumes"), ("network", "networks")):
+            for key, item in (config.get(section) or {}).items():
+                if not (item or {}).get("external"):
+                    names[kind].add((item or {}).get("name") or f"{self.project}_{key}")
+        return names
+
     def _unmarked(self) -> list[str]:
-        """The project's volumes and networks that do not carry this run's token."""
+        """The volumes and networks `down` could remove that do not carry this run's token."""
         token = json.loads((self.directory / OWNER_FILE).read_text()).get("token")
         project = f"label={PROJECT_LABEL}={self.project}"
         template = f'{{{{index .Labels "{RUN_LABEL}"}}}}'
+        declared = self._declared()
         offenders = []
         for kind in ("volume", "network"):
-            names = subprocess.run(
-                ["docker", kind, "ls", "-q", "--filter", project],
+            listing = lambda *filters: set(subprocess.run(  # noqa: E731
+                ["docker", kind, "ls", "-q", *filters],
                 capture_output=True, text=True, check=True,
-            ).stdout.split()  # fmt: skip
-            for name in names:
+            ).stdout.split())  # fmt: skip
+            names = listing("--filter", project) | (declared[kind] & listing())
+            for name in sorted(names):
                 marked = subprocess.run(
                     ["docker", kind, "inspect", name, "--format", template],
                     capture_output=True, text=True, check=True,
@@ -369,7 +388,11 @@ class Stack:
             return False, (
                 f"the ownership record in {self.directory} is not for project {self.project} here"
             )
-        if offenders := self._unmarked():
+        try:
+            offenders = self._unmarked()
+        except (RuntimeError, ValueError) as error:  # unable to say what teardown would remove
+            return False, str(error)
+        if offenders:
             return False, (
                 f"{offenders[0]} of project {self.project} was not made by this run "
                 f"(it does not carry this record's token)"
