@@ -8,7 +8,7 @@ and **Act** (what it does for them).
 
 ## Status
 
-Stage 1, foundation. Three spikes run before any other work: see `docs/spikes`.
+Stage 1, foundation: the chat, the component gallery, behaviour capture and the adaptive engine, with no adaptation of the product itself yet (`docs/stage-1-spec.md`).
 
 ## Start here
 
@@ -17,37 +17,96 @@ Stage 1, foundation. Three spikes run before any other work: see `docs/spikes`.
 - `docs/adr/`: the decisions that are hard to reverse, and why they were made.
 - `docs/architecture.md`: the agreed design.
 - `docs/contracts.md`: the exact shapes the build is written against.
-- `docs/components.md`: the 35 components, their sources and the design tokens.
+- `docs/components.md`: the 39 components, their sources and the design tokens.
 - `docs/stage-1-spec.md`: the Stage 1 goal, spikes and tickets.
 - `docs/spikes/`: the three spike briefs.
 
 ## Requirements
 
-16 GB of RAM minimum, 32 GB comfortable. Docker Engine 28.3.3 or newer (or a Docker Desktop that
-ships it): older engines let other hosts on the same network segment, or after a firewalld
-reload on Linux, reach ports published on `127.0.0.1`, which the passcode rule below relies
-on not happening.
+- **Machine:** 16 GB of RAM minimum, 32 GB comfortable. Setup checks this first and stops with a
+  clear message if the machine has less.
+- **Docker:** Docker Engine 28.3.3 or newer (or a Docker Desktop that ships it): older engines
+  let other hosts on the same network segment, or after a firewalld reload on Linux, reach ports
+  published on `127.0.0.1`, which the passcode rule below relies on not happening. Docker must be
+  running, with about 25 GB of disk for its images (22 GB measured).
+- **Tools on the host:** `git`, `make`, [uv](https://docs.astral.sh/uv/) 0.11.25 and Node.js 26.13.1
+  (see `.node-version`). `make install` fetches the pinned Python, pnpm and browser.
+- **A Codex subscription:** every model call goes through Hermes, which signs in to it. Only you can
+  do that sign-in.
+- **Free ports on this machine:** 5173 (app), 18000 (the event store) and 18642 (Hermes); change them in
+  `.env` (`WEB_PORT`, `POSTHOG_PORT`, `HERMES_PORT`).
+
+## Setup
+
+One path, from a fresh clone. `make setup` is safe to run again at any point, and each run ends with one
+line, `setup-status: ...`, that says where it stopped.
+
+1. `make setup`. It checks the memory, installs the workspaces, creates `.env` with generated secrets,
+   starts the whole stack with Docker Compose, applies the migrations, sets Hermes to the model in
+   `deploy/hermes/model.json` and registers Implicity's tool server with it, then checks the event store.
+   The first start pulls the images and lets the event store build its databases, which took 25 minutes on
+   a machine that already had the images. It stops with `setup-status: event-store-key-needed`.
+2. Open the event store at `http://127.0.0.1:18000`, create your account, create a personal API key with the
+   scopes setup printed, put it in `.env` as `POSTHOG_PERSONAL_API_KEY`, and run `make setup` again. Setup
+   reuses the sole project on a new account, or the project named by `POSTHOG_PROJECT_NAME`, and stores its
+   project key in `VITE_POSTHOG_API_KEY` for the app. It stops with `setup-status: sign-in-needed`.
+3. Sign Hermes in to the Codex subscription. Only you can do this; setup already pointed Hermes at it.
+   Paste this as it is, finish the sign-in in the browser, and run `make setup` once more:
+
+   ```sh
+   docker compose exec hermes hermes auth add openai-codex --type oauth
+   ```
+
+   It ends with `setup-status: complete`.
+4. Open <http://localhost:5173/chat.html> for the chat and <http://localhost:5173/> for the component
+   gallery. `make down` stops the stack and keeps its data (Hermes's sign-in lives in a volume).
+
+Setup is the one command. Its first run stops for the two things only a person can do, the event store's
+key and the Codex sign-in, and each stop says what to do. A repeat `make setup` that brings every service up
+healthy and changes nothing is the proof that it worked.
+
+Setup stops with exit code 2 at both stopping points, so read the `setup-status` line, not the code. The
+event store page opens only in an interactive terminal; set `IMPLICITY_SETUP_NO_BROWSER=1` to keep it
+closed (also suppressed when `CI` is `1`, `true` or `yes`, case-insensitive).
+
+## Acceptance
+
+`make acceptance` clones the repository fresh into `~/.cache/implicity-acceptance` (set `IMPLICITY_ACCEPTANCE_DIR` to choose another place). It is not a temporary directory, because macOS cleans those by age and can empty a clone's `.venv` and `node_modules` mid-run. Clones there are never pruned automatically; a run that cannot delete its clone says so and names the path.
+
+The run brings up its own Compose project on free ports, uses only that project, and removes only what it made. It then runs the five Stage 1 checks. Run it on a quiet machine. It creates the event store's account and key itself, as you do in step 2.
+
+| Check | How it is proved |
+| --- | --- |
+| 1. One command brings the whole system up | `make setup` stops at each point it names, every service is healthy after every run, and the repeat run, where this check passes, changes nothing: the same containers started at the same times, the same `.env`, Hermes's model and tool server, migration state and registered event store queries. Acceptance runs the repeat at the sign-in stop, so it needs no one to sign in |
+| 2. A chat works through Hermes on Codex | Hermes is set to the configured provider and signed in to it; a real turn completes; a second turn calls Catalogue, which succeeds, and then Render, which succeeds with a spec id in the app's UUID form, and the new stored answer of that turn carries the same id |
+| 3. The gallery shows all 39 skeletons in three looks, on desktop and tablet | every skeleton listed in `docs/components.md` and every state it declares has one card with a preview that reports it rendered that very entry and state (a placeholder does not count), visible, in the look's tokens, in light and dark. The one skeleton that draws nothing, the empty `AttachmentTray`, must still have its card, its mounted identity and its accessible "No attachments" group |
+| 4. Behaviour events reach the event store with no message content | a real chat in a browser, followed by one more action so a completed answer's turn ends; that session's stored events are read back and each must be a contract event with exactly the contract's fields plus only the store's documented `$ip` and `$sent_at`, none may hold what was typed or answered, and the chat's own `answer_shown` and `turn_summary` must be there |
+| 5. The engine demo adapts one dimension from canned counts, with Undo | Playwright drives the real demo: the dimension changes, Undo restores it, and it stays restored after a reload |
+
+Check 4 types text and keys and reads an answer or its failure. Stage 1 chat has attachments off, so no file
+name reaches it; file-name and key stripping are covered by the capture tests, and the file-enabled Composer
+fixture exercises a real attachment.
+
+Check 2 needs you. Until Hermes is signed in it reports `NEEDS A PERSON`, leaves the stack running, and prints
+the commands to run. Every one of them names the stack's own Compose project, file and `.env`, and quotes its
+paths, so they work from any directory and whatever `COMPOSE_*` variables your shell has exported. Paste the
+sign-in command it prints, then the resume command, which runs checks 2 to 5 again. A directory left running
+records its own project in its `.env`, and `make acceptance-stack` there uses that one, not an exported name.
+The script exits 0 when every check passed, 1 when one failed and 3 when nothing failed but a check needs a
+person; `make` shows 3 as `Error 3` and exits 2 itself.
+
+To stop a stack that acceptance left running and keep its data, or to remove it completely, use the stop and
+remove commands it printed; remove the directory afterwards. A run that needed no one removes its own project
+and its clone when it finishes, and keeps the clone, saying so, if the removal did not succeed.
+
+`make acceptance-stack` on your own stack runs checks 2 to 5 there. Check 4 reads events back with a key that
+can only query, made for the run through the event source and deleted before the run ends, whether it passes
+or fails, so the stack ends with exactly the keys it started with.
 
 ## Development
 
-Run `make setup` to check the machine, generate missing local secrets, and start
-the development stack. On first run, create your PostHog account at the printed
-local URL, then create a personal API key with `project:read`, `project:write`,
-`endpoint:read`, `endpoint:write`, `insight_variable:read` and
-`insight_variable:write` scopes.
-Put it in `.env` as
-`POSTHOG_PERSONAL_API_KEY` and run `make setup` again. Setup reuses the sole
-project on a new account, or the project named by `POSTHOG_PROJECT_NAME`, and
-stores its project key in `VITE_POSTHOG_API_KEY` for the app. If Hermes reports
-`openai-codex: logged out`, run
-`hermes auth add openai-codex` inside its container, finish sign-in and rerun
-setup.
-The gallery capture is disabled by default. To send gallery events to a
-throwaway PostHog project, set `VITE_GALLERY_CAPTURE_ENABLED=true` and
-`VITE_POSTHOG_HOST=http://127.0.0.1:18000` in the repository-root `.env`.
-The PostHog page opens only in an interactive terminal; set
-`IMPLICITY_SETUP_NO_BROWSER=1` to keep it closed (also suppressed when `CI` is
-`1`, `true` or `yes`, case-insensitive).
+The gallery capture is disabled by default. To send gallery events to a throwaway event store project, set
+`VITE_GALLERY_CAPTURE_ENABLED=true` and `VITE_POSTHOG_HOST=http://127.0.0.1:18000` in the repository-root `.env`.
 
 Install the pinned workspaces with `make install`; run `make lint` and `make test`.
 The TypeScript workspace uses the Node.js version in `.node-version` and npm;
@@ -62,18 +121,16 @@ with `make up-development` or `make up-production`; each command waits up to
 project is named `implicity-6deadshot9-local`.
 
 Run `make compose-smoke` to check image pins and required secrets, prove Compose
-rejects an unhealthy service, send a synthetic Event through PostHog capture to
+rejects an unhealthy service, send a synthetic Event through the event store's capture to
 the query API, and verify ZooKeeper data survives `make down`/`make up-development`.
 The smoke command uses and removes an isolated Compose project.
 
-Hermes keeps its configuration in a named volume. After the first start, run
-`docker compose exec hermes hermes setup` to configure it, then complete Codex
-subscription sign-in yourself inside the container. Keep that volume to retain the
-sign-in. Both API services run the T14 FastAPI app; development mounts `api/src`
-with Uvicorn reload enabled. For chat, put the Hermes API key in `.env`, start the
-development profile with `make up-development`, apply the app migrations with
-`docker compose --profile development exec api-development uv run --locked alembic -c api/alembic.ini upgrade head`,
-then open `http://localhost:5173/chat.html`. Vite proxies `/api` and `/consent` to the API container.
+Hermes keeps its configuration in a named volume; keep that volume to retain the sign-in. Both API
+services run the T14 FastAPI app; development mounts `api/src` with Uvicorn reload enabled. Vite proxies
+`/api` and `/consent` to the API container.
+
+The engine demo runs on its own with `pnpm --filter @implicity/engine-demo dev`, on ports 5322 (its host) and
+5324 (the page).
 
 Access: the app is open from the machine itself, and any other device must send the
 passcode from `IMPLICITY_PASSCODE` in `.env` (generated by `make setup`) as the password

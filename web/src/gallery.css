@@ -48,3 +48,6 @@ body:has([role="dialog"]) #root { min-height: 100vh; }
 .gallery[data-texture="paper-grain"] { background-image: url("/textures/paper-grain.svg"); }
 html[data-texture="paper-grain"] { background-color: var(--background); background-image: url("/textures/paper-grain.svg"); }
 .gallery-error { color: var(--destructive); }
+
+/* Marks a preview's skeleton without adding a box of its own around it. */
+[data-skeleton-root] { display: contents; }

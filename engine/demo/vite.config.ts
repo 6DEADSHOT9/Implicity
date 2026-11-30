@@ -1,5 +1,7 @@
 import { defineConfig } from "vitest/config";
-import ports from "./ports.json" with { type: "json" };
+import fixedPorts from "./ports.json" with { type: "json" };
+
+const ports = { host: Number(process.env.DEMO_HOST_PORT ?? fixedPorts.host), app: Number(process.env.DEMO_APP_PORT ?? fixedPorts.app) };
 
 export default defineConfig({
   server: {

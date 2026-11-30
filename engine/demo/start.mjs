@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import ports from "./ports.json" with { type: "json" };
+import fixedPorts from "./ports.json" with { type: "json" };
 import { fileURLToPath } from "node:url";
 
+// The environment can move the demo, so parallel acceptance runs each get their own.
+const ports = { host: Number(process.env.DEMO_HOST_PORT ?? fixedPorts.host), app: Number(process.env.DEMO_APP_PORT ?? fixedPorts.app) };
 const cwd = fileURLToPath(new URL("./", import.meta.url));
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const vite = fileURLToPath(new URL("./node_modules/vite/bin/vite.js", import.meta.url));

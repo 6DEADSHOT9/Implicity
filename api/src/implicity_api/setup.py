@@ -1,14 +1,16 @@
 import json
 import os
-import platform
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
+from implicity_api.machine import TOO_SMALL, memory_sufficient, total_memory
+from implicity_api.machine import memory_check as check_memory
 from implicity_api.modules import event_source
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -16,19 +18,6 @@ SECRET_BYTES = {
     "HERMES_API_KEY": 32,
     **event_source.EVENT_STORE_SECRET_BYTES,
 }
-
-
-def memory_sufficient(total_bytes: int) -> bool:
-    return total_bytes >= 16 * 1024**3
-
-
-def total_memory() -> int:
-    if platform.system() == "Darwin":
-        return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemTotal:"):
-            return int(line.split()[1]) * 1024
-    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
 
 
 def _assignment(line: str):
@@ -93,8 +82,9 @@ def _expand(value: str, lookup, depth: int = 0) -> str:
 
 
 def _env_lines(
-    path: Path, *, ignore_shell_tz=False
+    path: Path, *, ignore_shell_tz=False, environ=None
 ) -> tuple[list[str], dict[str, str]]:
+    environ = os.environ if environ is None else environ
     lines = path.read_text().splitlines() if path.exists() else []
     parsed = {}
     for line in lines:
@@ -106,8 +96,8 @@ def _env_lines(
     resolving = set()
 
     def lookup(key):
-        if key in os.environ and not (key == "TZ" and ignore_shell_tz):
-            return os.environ[key]
+        if key in environ and not (key == "TZ" and ignore_shell_tz):
+            return environ[key]
         if key in resolved:
             return resolved[key]
         if key not in parsed or key in resolving:
@@ -119,6 +109,16 @@ def _env_lines(
         return resolved[key]
 
     return lines, {key: lookup(key) or "" for key in parsed}
+
+
+def read_env(path: Path, environ=None) -> dict[str, str]:
+    """A dotenv file's own values, read as setup reads them (export, quotes, comments,
+    colon assignments, interpolation).
+
+    `environ` is what `${VAR}` may be filled from, and what may override a file value.
+    By default nothing is, so the file alone decides.
+    """
+    return _env_lines(path, environ={} if environ is None else environ)[1]
 
 
 def _write_env(path: Path, lines: list[str]) -> None:
@@ -258,8 +258,12 @@ def ensure_env(
     return values
 
 
-def _run(args: list[str], *, capture=False, env=None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, check=True, text=True, capture_output=capture, env=env)
+def _run(
+    args: list[str], *, capture=False, env=None, input=None
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args, check=True, text=True, capture_output=capture, env=env, input=input
+    )
 
 
 def _healthy_stack() -> bool:
@@ -295,19 +299,39 @@ def _container_ids() -> tuple[str, ...]:
     return tuple(sorted(result.stdout.splitlines()))
 
 
-def _codex_auth_status() -> str:
+def hermes_model() -> dict:
+    """The model Hermes is set to use, from this repository's Hermes configuration.
+
+    Implicity's code never names a provider: the choice lives in this file, which setup
+    applies to Hermes and acceptance checks Hermes against.
+    """
+    return json.loads((ROOT / "deploy" / "hermes" / "model.json").read_text())
+
+
+def hermes_sign_in_command(provider: str) -> str:
+    """The command to sign Hermes in, naming the stack setup is running against.
+
+    Setup runs under the Compose selection it was given, and a command pasted later from
+    another shell would run under that shell's. The project, file and dotenv
+    given are written into the command, so it cannot reach another stack.
+    """
+    pinned = []
+    if project := os.environ.get("COMPOSE_PROJECT_NAME"):
+        pinned += ["-p", project]
+    # COMPOSE_FILE may name several files; the command names each of them.
+    for file in filter(None, os.environ.get("COMPOSE_FILE", "").split(os.pathsep)):
+        pinned += ["-f", file]
+    if env_file := os.environ.get("COMPOSE_ENV_FILES"):
+        pinned += ["--env-file", env_file]
+    return shlex.join(
+        ["docker", "compose", *pinned, "exec", "hermes", "hermes", "auth", "add"]
+        + [provider, "--type", "oauth"]
+    )
+
+
+def _auth_status(provider: str) -> str:
     result = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "hermes",
-            "hermes",
-            "auth",
-            "status",
-            "openai-codex",
-        ],
+        [*HERMES, "exec", "-T", "hermes", "hermes", "auth", "status", provider],
         check=False,
         text=True,
         capture_output=True,
@@ -315,16 +339,18 @@ def _codex_auth_status() -> str:
     if result.returncode:
         return "unknown"
     status = result.stdout + result.stderr
-    if hermes_codex_signed_in(status):
+    if hermes_signed_in(status, provider):
         return "signed-in"
-    if re.search(r"(?im)^openai-codex:\s*logged out\b", status):
+    if re.search(rf"(?im)^{re.escape(provider)}:\s*logged out\b", status):
         return "logged-out"
     return "unknown"
 
 
-def hermes_codex_signed_in(status: str) -> bool:
+def hermes_signed_in(status: str, provider: str) -> bool:
     return bool(
-        re.search(r"(?im)^openai-codex:\s*(?:authenticated|logged in)\b", status)
+        re.search(
+            rf"(?im)^{re.escape(provider)}:\s*(?:authenticated|logged in)\b", status
+        )
     )
 
 
@@ -344,12 +370,144 @@ def _refresh_capture() -> None:
     )
 
 
+MCP_URL = "http://api-development:8000/mcp"
+HERMES = ["docker", "compose", "--profile", "development"]
+
+
+def _hermes(*args: str) -> str:
+    return _run([*HERMES, "exec", "-T", "hermes", "hermes", *args], capture=True).stdout
+
+
+def _hermes_value(key: str):
+    """A Hermes configuration value as JSON, or None when it is not set."""
+    try:
+        return json.loads(_hermes("config", "get", key, "--json"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        return None
+
+
+def _hermes_unset(key: str) -> None:
+    """Remove a setting. One already gone counts as removed, as it does on a rerun."""
+    try:
+        _hermes("config", "unset", key)
+    except subprocess.CalledProcessError:
+        if _hermes_value(key) is not None:
+            raise
+
+
+def discovered_tools(output: str) -> set[str]:
+    """The exact tool names `hermes mcp test` lists, one per line after its header."""
+    after = output.partition("Tools discovered")[2]
+    return {
+        match[1]
+        for line in after.splitlines()[1:]
+        if (match := re.match(r"\s{2,}([A-Za-z0-9_.:-]+)(?:\s{2,}|$)", line))
+    }
+
+
+def _gateway_stale_command() -> list[str]:
+    """Whether config.yaml is newer than the gateway process that serves chats.
+
+    The process is the one the gateway reports as its own (writer_pid), not PID 1. The
+    key is read inside the container, so no credential is on this command line.
+    """
+    script = (
+        'pid=$(curl -fsS -H "Authorization: Bearer $API_SERVER_KEY" '
+        "http://127.0.0.1:8642/health/detailed "
+        "| grep -o '\"writer_pid\": *[0-9]*' | grep -o '[0-9]*$') || exit 2; "
+        'test -n "$pid" || exit 2; '
+        'test /opt/data/config.yaml -nt "/proc/$pid"'
+    )
+    return [*HERMES, "exec", "-T", "hermes", "sh", "-c", script]
+
+
+def _hermes_config_is_newer_than_gateway() -> bool:
+    """A change saved but never loaded, say by a setup that was interrupted.
+
+    If the gateway's process cannot be found, treat it as not loaded.
+    """
+    return subprocess.run(_gateway_stale_command(), check=False).returncode != 1
+
+
+def _configure_hermes() -> str:
+    """Make Hermes use the configured model and Implicity's tool server, and prove it.
+
+    Returns the provider. Idempotent: it changes what differs, restarts Hermes only when
+    a change has not been loaded yet, and leaves other settings and connections alone.
+    """
+    wanted = hermes_model()
+    changed = False
+    current = _hermes_value("model") or {}
+    for key, value in {
+        "provider": wanted["provider"],
+        "default": wanted.get("default"),
+        "base_url": None,
+    }.items():
+        if current.get(key) != value:
+            if value is None:
+                _hermes_unset(f"model.{key}")
+            else:
+                _hermes("config", "set", f"model.{key}", value)
+            changed = True
+    entry = _hermes_value("mcp_servers.implicity") or {}
+    for key, value in {"url": MCP_URL, "enabled": "true"}.items():
+        if entry.get(key) != (value == "true" if key == "enabled" else value):
+            _hermes("config", "set", f"mcp_servers.implicity.{key}", value)
+            changed = True
+    if changed or _hermes_config_is_newer_than_gateway():
+        try:
+            _run([*HERMES, "restart", "hermes"])
+            _run([*HERMES, "up", "-d", "--no-deps", "--wait", "hermes"])
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                "Hermes did not come back healthy after its configuration changed"
+            ) from error
+    model = _hermes_value("model") or {}
+    if model.get("provider") != wanted["provider"] or model.get("base_url"):
+        raise RuntimeError(f"Hermes is not set to use {wanted['provider']}: {model}")
+    listing = _hermes("mcp", "list")
+    row = re.search(
+        r"(?m)^\s*implicity\s+\S+\s+(?P<tools>\S+)\s+\S*\s*(?P<state>enabled|disabled)\b",
+        listing,
+    )
+    if not row or row["state"] != "enabled" or row["tools"] != "all":
+        raise RuntimeError(
+            "Hermes has Implicity's tool server disabled or with some tools off: run "
+            "`hermes mcp configure implicity` in its container, then run setup again"
+        )
+    try:
+        tested = _hermes("mcp", "test", "implicity")
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"Hermes cannot reach Implicity's tool server at {MCP_URL}"
+        ) from error
+    missing = [t for t in ("catalogue", "render") if t not in discovered_tools(tested)]
+    if missing:
+        raise RuntimeError(f"Hermes did not discover the tool(s): {', '.join(missing)}")
+    print(f"Hermes: set to {wanted['provider']}; tools catalogue and render discovered")
+    return wanted["provider"]
+
+
+def print_sign_in_needed(provider: str) -> None:
+    """Say the sign-in is the person's to do, and mark the checkpoint for acceptance.
+
+    A run that manages the stack sets IMPLICITY_SETUP_QUIET_SIGNIN and prints the
+    instruction itself once it knows the stack is its own; a person gets it here.
+    """
+    if os.environ.get("IMPLICITY_SETUP_QUIET_SIGNIN"):
+        print(f"Hermes sign-in to {provider} is required.")
+    else:
+        print(
+            f"Hermes sign-in to {provider} is required. Run "
+            f"`{hermes_sign_in_command(provider)}`, finish sign-in, then "
+            "run `make setup` again."
+        )
+    print("setup-status: sign-in-needed")
+
+
 def _setup() -> int:
     if not memory_sufficient(total_memory()):
-        print(
-            "Setup requires at least 16 GB of RAM; this machine has less.",
-            file=sys.stderr,
-        )
+        print(TOO_SMALL, file=sys.stderr)
         return 1
     env_path = ROOT / ".env"
     env_existed = env_path.exists()
@@ -401,6 +559,8 @@ def _setup() -> int:
         return error.returncode or 1
     print("Alembic: at head")
 
+    provider = _configure_hermes()
+
     event_store_status = event_source.configure_event_store(
         values,
         ROOT / "contracts" / "features",
@@ -408,36 +568,29 @@ def _setup() -> int:
         refresh_capture=_refresh_capture,
     )
     if event_store_status:
+        # One machine-readable line per stopping point, for the acceptance run.
+        if event_store_status == 2:
+            print("setup-status: event-store-key-needed")
         return event_store_status
 
-    auth_status = _codex_auth_status()
+    auth_status = _auth_status(provider)
     if auth_status == "logged-out":
-        print(
-            "Hermes Codex sign-in is required. Inside the Hermes container run "
-            "`hermes auth add openai-codex`, finish sign-in, then "
-            "run `make setup` again."
-        )
+        print_sign_in_needed(provider)
         return 2
     if auth_status != "signed-in":
         print(
-            "Hermes Codex sign-in check failed; run "
-            "`hermes auth status openai-codex` inside the Hermes container and retry.",
+            "Hermes sign-in check failed; run "
+            f"`hermes auth status {provider}` inside the Hermes container and retry.",
             file=sys.stderr,
         )
         return 1
-    print("Hermes Codex sign-in: present")
+    print(f"Hermes sign-in to {provider}: present")
+    print("setup-status: complete")
     return 0
 
 
 def memory_check() -> int:
-    if not memory_sufficient(total_memory()):
-        print(
-            "Setup requires at least 16 GB of RAM; this machine has less.",
-            file=sys.stderr,
-        )
-        return 1
-    print("Memory: OK (at least 16 GB)")
-    return 0
+    return check_memory(total_memory())
 
 
 def main() -> int:
