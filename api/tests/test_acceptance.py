@@ -1255,8 +1255,8 @@ volumes:
 def test_a_same_name_volume_with_no_labels_at_all_is_refused_and_survives(
     tmp_path, monkeypatch
 ):
-    # `down --volumes` removes volumes by the names in the Compose file, so the check has to
-    # cover those names, not only the volumes that carry the project label.
+    # `down --volumes` removes volumes by the names in the Compose file, so the check
+    # has to cover those names, not only the volumes with the project label.
     name = f"acc-test-bare-{uuid.uuid4().hex[:6]}"
     a = tmp_path / "a"
     try:
@@ -1264,7 +1264,7 @@ def test_a_same_name_volume_with_no_labels_at_all_is_refused_and_survives(
         volume = f"{name}_data"
         saved = (a / ".acceptance-owner").read_text()
         owner.compose("down", "--volumes", "--remove-orphans")
-        subprocess.run(  # an independent local volume: no project label, no token, no labels
+        subprocess.run(  # an independent local volume: no labels at all
             ["docker", "volume", "create", volume], check=True, capture_output=True
         )
         (a / ".acceptance-owner").write_text(saved)
