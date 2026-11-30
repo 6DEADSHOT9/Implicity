@@ -4,6 +4,7 @@ import defaultLook from "../../../contracts/looks/default.json" with { type: "js
 import focusedLook from "../../../contracts/looks/focused.json" with { type: "json" };
 import notebookLook from "../../../contracts/looks/notebook.json" with { type: "json" };
 import { selectGallerySettings } from "../browser/gallery-test-helpers";
+import { watchPreviewRequests } from "./preview-requests";
 
 // Stage 1 check 3 (docs/stage-1-spec.md): the gallery shows all 39 component skeletons in three looks, on desktop and
 // tablet. For every skeleton in docs/components.md, and every state its meta declares, in each look, on each device, in
@@ -88,9 +89,7 @@ for (const look of looks) {
     test(`all ${documented.length} skeletons mount in the ${look.id} look on ${device}, light and dark`, async ({ page }) => {
       test.setTimeout(180_000);
       // A frame that fails to load its modules stays empty for good, so what failed is recorded, not guessed at.
-      const failed: { what: string; frame: string }[] = [];
-      page.on("requestfailed", (request) => failed.push({ what: `${request.failure()?.errorText} ${new URL(request.url()).pathname}`, frame: request.frame().url() }));
-      page.on("response", (response) => { if (response.status() >= 400) failed.push({ what: `HTTP ${response.status()} ${new URL(response.url()).pathname}`, frame: response.frame()?.url() ?? "" }); });
+      const requests = watchPreviewRequests(page);
       const expected = new Map(await Promise.all(documented.map(async (id) => [id, await declaredStates(id)] as const)));
       // The gallery opens on desktop and swaps all its preview frames when the screen size changes. Frames that load
       // before that are thrown away mid-load, doubling the work for the server, so none loads until the size is chosen.
@@ -111,11 +110,10 @@ for (const look of looks) {
         try {
           await expect.poll(async () => (last = await problems(page, expected, look, mode, device)).length, { timeout: 60_000, intervals: [250, 500, 1000] }).toBe(0);
         } catch {
-          // What failed in the frames that never mounted, aborts included: an aborted module is the likely reason.
+          // What failed, or never answered, for the frames that never mounted: the preview document or a module of it.
           const unmounted = new Set(last.map((line) => line.split(":")[0]));
-          const inThose = failed.filter(({ frame }) => [...unmounted].some((key) => { const [entry, state] = key.split("/"); return frame.includes(`entry=${entry}&state=${state}`); }));
-          const requests = [...new Set(inThose.map(({ what }) => what))];
-          throw new Error(`${last.length} previews not right in ${look.id}/${device}/${mode}:\n${last.slice(0, 12).join("\n")}\nrequests that failed in those frames: ${requests.slice(0, 6).join(" | ") || "none"}`);
+          const lost = requests.about([...unmounted].map((key) => { const [entry, state] = key.split("/"); return { entry, state }; }));
+          throw new Error(`${last.length} previews not right in ${look.id}/${device}/${mode}:\n${last.slice(0, 12).join("\n")}\nrequests that failed or never answered for those previews: ${lost.slice(0, 8).join(" | ") || "none"}`);
         }
       }
     });
