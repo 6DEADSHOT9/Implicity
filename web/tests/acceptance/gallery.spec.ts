@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import defaultLook from "../../../contracts/looks/default.json" with { type: "json" };
 import focusedLook from "../../../contracts/looks/focused.json" with { type: "json" };
 import notebookLook from "../../../contracts/looks/notebook.json" with { type: "json" };
@@ -92,10 +92,20 @@ for (const look of looks) {
       page.on("requestfailed", (request) => failed.push({ what: `${request.failure()?.errorText} ${new URL(request.url()).pathname}`, frame: request.frame().url() }));
       page.on("response", (response) => { if (response.status() >= 400) failed.push({ what: `HTTP ${response.status()} ${new URL(response.url()).pathname}`, frame: response.frame()?.url() ?? "" }); });
       const expected = new Map(await Promise.all(documented.map(async (id) => [id, await declaredStates(id)] as const)));
+      // The gallery opens on desktop and swaps all its preview frames when the screen size changes. Frames that load
+      // before that are thrown away mid-load, doubling the work for the server, so none loads until the size is chosen.
+      const held: Route[] = [];
+      await page.route("**/preview.html*", (route) => { held.push(route); });
       await page.goto("/");
       await expect(page.locator("article[data-skeleton]").first()).toBeVisible();
       for (const mode of ["light", "dark"] as const) {
         await selectGallerySettings(page, { Look: look.id, "Screen size": device, Mode: mode, Density: look.density, "Text size": String(look.text_size) });
+        if (held.length) {
+          await page.waitForFunction((wanted) => [...document.querySelectorAll("iframe.gallery-preview-frame")].every((frame) => (frame as HTMLElement).dataset.deviceClass === wanted), device);
+          await page.unroute("**/preview.html*");
+          // Only frames still on the page load: serving the replaced desktop frames would be the doubled work.
+          await Promise.all(held.splice(0).map((route) => (route.request().frame().isDetached() ? route.abort() : route.continue()).catch(() => undefined)));
+        }
         let last: Problem[] = [];
         // Mounting takes seconds, not minutes: a longer wait would only hide a frame that never will.
         try {
