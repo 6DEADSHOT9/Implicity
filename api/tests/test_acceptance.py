@@ -1414,3 +1414,45 @@ def test_the_fresh_clone_lives_outside_the_cleaned_temporary_directory(
     chosen = tmp_path / "elsewhere"
     assert acceptance.clone_parent({"IMPLICITY_ACCEPTANCE_DIR": str(chosen)}) == chosen
     assert chosen.is_dir()
+
+
+def undeletable_clone(tmp_path):
+    """A clone directory with a file nobody can delete: its folder is read-only."""
+    clone = tmp_path / "clone"
+    (clone / "node_modules").mkdir(parents=True)
+    (clone / "node_modules" / "left-behind.txt").write_text("x")
+    (clone / "node_modules").chmod(0o500)
+    return clone
+
+
+def test_a_clone_that_cannot_be_deleted_is_not_reported_as_removed(tmp_path):
+    stack = (
+        retained(tmp_path / "parent") if (tmp_path / "parent").mkdir() is None else 0
+    )
+    clone = undeletable_clone(tmp_path)
+    try:
+        outcome = acceptance.finish(stack, clone, acceptance.Outcome("removed"))
+        assert outcome != "removed" and not outcome.refused
+        assert str(clone) in outcome and "by hand" in outcome
+        assert clone.exists()
+    finally:
+        (clone / "node_modules").chmod(0o700)
+
+
+def test_closeout_reports_the_leftover_directory_and_the_exit_status_follows(
+    tmp_path, monkeypatch, capsys
+):
+    (tmp_path / "parent").mkdir()
+    stack = retained(tmp_path / "parent")
+    clone = undeletable_clone(tmp_path)
+    monkeypatch.setattr(stack, "may_remove", lambda: (True, ""))
+    monkeypatch.setattr(stack, "teardown", lambda: acceptance.Outcome("removed"))
+    results = {"1 one command brings it up": ("PASS", "ok")}
+    try:
+        results = acceptance.close_out(stack, clone, results, keep=False)
+        code = acceptance.report(results)
+        printed = capsys.readouterr().out
+        assert str(clone) in printed and "by hand" in printed
+        assert code == 1 and results["cleanup"][0] == "FAIL"
+    finally:
+        (clone / "node_modules").chmod(0o700)

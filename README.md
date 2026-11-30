@@ -71,7 +71,7 @@ closed (also suppressed when `CI` is `1`, `true` or `yes`, case-insensitive).
 
 ## Acceptance
 
-`make acceptance` clones the repository fresh into `~/.cache/implicity-acceptance` (set `IMPLICITY_ACCEPTANCE_DIR` to choose another place; not a temporary directory, because macOS deletes files there that were last accessed over three days ago, which empties a clone's `.venv` and `node_modules` mid-run), brings up its own Compose project on
+`make acceptance` clones the repository fresh into `~/.cache/implicity-acceptance` (set `IMPLICITY_ACCEPTANCE_DIR` to choose another place; not a temporary directory, which macOS cleans by age and can empty a clone's `.venv` and `node_modules` mid-run). Clones there are never pruned automatically; a run that cannot delete its clone says so and names the path, brings up its own Compose project on
 free ports (it uses only that project and removes only what it made), and runs the five Stage 1 checks. Run
 it on a quiet machine. It creates the event store's account and key itself, as you do in step 2.
 

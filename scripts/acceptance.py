@@ -109,6 +109,7 @@ class Outcome(str):
     containers belong to another directory: there is then nothing to retry or suggest."""
 
     refused = False
+    leftover = False  # the Docker stack is gone, but its directory could not be deleted
     why = ""
 
 
@@ -417,9 +418,23 @@ class Stack:
 
 
 def finish(stack: Stack, clone: Path, outcome: str) -> str:
-    """Delete the clone only when its stack is gone; a stack still there keeps its directory."""
-    if outcome == "removed":
-        shutil.rmtree(clone, ignore_errors=True)
+    """Delete the clone only when its stack is gone; a stack still there keeps its directory.
+
+    A directory that cannot be deleted is a leftover, not a removal: it is reported with its
+    path, and left for the person, since clones now live in a cache that is never pruned.
+    """
+    if outcome != "removed":
+        return outcome
+    problems = []
+    shutil.rmtree(clone, onexc=lambda _f, path, error: problems.append((path, error)))
+    if clone.exists():
+        path, error = problems[0] if problems else (clone, "it is still there")
+        left = Outcome(
+            f"the stack is removed, but {clone} could not be deleted ({error}: {path}); "
+            f"remove it by hand"
+        )
+        left.leftover = True
+        return left
     return outcome
 
 
@@ -446,6 +461,8 @@ def handoff(
         )
     if outcome == "removed":
         return "Teardown: removed"
+    if getattr(outcome, "leftover", False):
+        return f"Teardown: {outcome}"  # nothing to retry: only the directory is left
     return (
         f"Teardown: {outcome}\nThe clone is kept at {clone}. To try again, run\n{retry}"
     )
@@ -467,6 +484,11 @@ def close_out(stack: Stack, clone: Path, results: dict, keep: bool) -> dict:
     else:
         outcome = None if kept else finish(stack, clone, stack.teardown())
     print(handoff(stack, clone, kept, outcome, decision))
+    if outcome is not None and outcome != "removed":
+        results["cleanup"] = (
+            FAIL,
+            str(outcome),
+        )  # the exit status must show a leftover
     if not ok:
         for name, (status, detail) in list(results.items()):
             if status == HUMAN:
