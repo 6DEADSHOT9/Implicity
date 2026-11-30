@@ -315,12 +315,14 @@ def hermes_sign_in_command(provider: str) -> str:
     another shell would run under that shell's. The project, file and dotenv
     given are written into the command, so it cannot reach another stack.
     """
-    given = {
-        "-p": os.environ.get("COMPOSE_PROJECT_NAME"),
-        "-f": os.environ.get("COMPOSE_FILE"),
-        "--env-file": os.environ.get("COMPOSE_ENV_FILES"),
-    }
-    pinned = [part for flag, value in given.items() if value for part in (flag, value)]
+    pinned = []
+    if project := os.environ.get("COMPOSE_PROJECT_NAME"):
+        pinned += ["-p", project]
+    # COMPOSE_FILE may name several files; the command names each of them.
+    for file in filter(None, os.environ.get("COMPOSE_FILE", "").split(os.pathsep)):
+        pinned += ["-f", file]
+    if env_file := os.environ.get("COMPOSE_ENV_FILES"):
+        pinned += ["--env-file", env_file]
     return shlex.join(
         ["docker", "compose", *pinned, "exec", "hermes", "hermes", "auth", "add"]
         + [provider, "--type", "oauth"]

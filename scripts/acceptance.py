@@ -25,6 +25,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api" / "src"))
 
@@ -33,6 +35,8 @@ from implicity_api.modules.event_source import acceptance as events  # noqa: E40
 
 PASS, FAIL, HUMAN = "PASS", "FAIL", "NEEDS A PERSON"
 OWNER_FILE = ".acceptance-owner"
+LABELS_FILE = "compose.acceptance.yaml"
+RUN_LABEL = "implicity.acceptance.run"
 PROJECT_LABEL = "com.docker.compose.project"
 WORKDIR_LABEL = "com.docker.compose.project.working_dir"
 RENDER, CATALOGUE = "mcp__implicity__render", "mcp__implicity__catalogue"
@@ -120,10 +124,13 @@ class Stack:
     def __init__(self, directory: Path, project: str, base_env=None):
         self.directory = directory
         self.project = project
+        self.files = [directory / "compose.yaml"]
+        if (directory / LABELS_FILE).exists():
+            self.files.append(directory / LABELS_FILE)
         self.env = {
             **clean_environ(dict(os.environ if base_env is None else base_env), directory),
             "COMPOSE_PROJECT_NAME": project,
-            "COMPOSE_FILE": str(directory / "compose.yaml"),
+            "COMPOSE_FILE": os.pathsep.join(map(str, self.files)),
             "COMPOSE_ENV_FILES": str(directory / ".env"),
             "IMPLICITY_SETUP_NO_BROWSER": "1",
             # Nested setup reports the checkpoint but leaves the instruction to this runner,
@@ -134,7 +141,7 @@ class Stack:
     def _compose_args(self, *args: str) -> list[str]:
         return [
             "docker", "compose", "-p", self.project,
-            "-f", str(self.directory / "compose.yaml"),
+            *[part for file in self.files for part in ("-f", str(file))],
             "--env-file", str(self.directory / ".env"),
             "--profile", "development", *args,
         ]  # fmt: skip
@@ -295,50 +302,55 @@ class Stack:
             "env_file": os.path.realpath(self.directory / ".env"),
         }
 
-    def _resources(self) -> list[str]:
-        """Identities of the project's volumes and networks as they are now. A volume is named
-        and dated, since a later stack that reuses the project name reuses the volume names."""
-        label = f"label={PROJECT_LABEL}={self.project}"
-        found = []
-        names = subprocess.run(
-            ["docker", "volume", "ls", "-q", "--filter", label],
-            capture_output=True, text=True, check=True,
-        ).stdout.split()  # fmt: skip
-        for name in names:
-            made = subprocess.run(
-                ["docker", "volume", "inspect", name, "--format", "{{.CreatedAt}}"],
+    def _unmarked(self) -> list[str]:
+        """The project's volumes and networks that do not carry this run's token."""
+        token = json.loads((self.directory / OWNER_FILE).read_text()).get("token")
+        project = f"label={PROJECT_LABEL}={self.project}"
+        template = f'{{{{index .Labels "{RUN_LABEL}"}}}}'
+        offenders = []
+        for kind in ("volume", "network"):
+            names = subprocess.run(
+                ["docker", kind, "ls", "-q", "--filter", project],
                 capture_output=True, text=True, check=True,
-            ).stdout.strip()  # fmt: skip
-            found.append(f"volume {name} made {made}")
-        found += [
-            f"network {net}"
-            for net in subprocess.run(
-                ["docker", "network", "ls", "-q", "--no-trunc", "--filter", label],
-                capture_output=True,
-                text=True,
-                check=True,
             ).stdout.split()  # fmt: skip
-        ]
-        return sorted(found)
+            for name in names:
+                marked = subprocess.run(
+                    ["docker", kind, "inspect", name, "--format", template],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()  # fmt: skip
+                if not token or marked != token:
+                    offenders.append(f"{kind} {name}")
+        return offenders
 
     def record_owner(self) -> None:
-        """Write down, in this directory, which project it made. A container's label does not
-        survive a stop, so this is what lets a stopped stack still be told from someone else's."""
-        (self.directory / OWNER_FILE).write_text(
-            json.dumps({**self._record(), "resources": []})
-        )
+        """Mark this directory as the maker of the project, before anything is created.
 
-    def record_resources(self) -> None:
-        """Add the project's volumes and networks, as they are now, to the record, so removal
-        can be limited to exactly what this run made. Only for a project that is ours."""
-        path = self.directory / OWNER_FILE
-        if not path.exists() or not self.owned()[0]:
-            return
-        written = json.loads(path.read_text())
-        written["resources"] = sorted(
-            {*written.get("resources", []), *self._resources()}
+        A random token goes into the record and, through a Compose file written here, onto every
+        volume and network the stack creates. Removal then needs the token on all of them, which
+        no stack made by anyone else can have, whatever it is named and whenever it was made.
+        A container's own label does not survive a stop; this does.
+        """
+        token = uuid.uuid4().hex
+        labels = {RUN_LABEL: token}
+        declared = {}
+        compose = self.directory / "compose.yaml"
+        if compose.exists():
+            declared = yaml.safe_load(compose.read_text()) or {}
+        marked = {
+            "volumes": {
+                name: {"labels": labels} for name in declared.get("volumes") or {}
+            },
+            "networks": {
+                name: {"labels": labels}
+                for name in {"default", *(declared.get("networks") or {})}
+            },
+        }
+        (self.directory / LABELS_FILE).write_text(json.dumps(marked))
+        (self.directory / OWNER_FILE).write_text(
+            json.dumps({**self._record(), "token": token})
         )
-        path.write_text(json.dumps(written))
+        self.files = [compose, self.directory / LABELS_FILE]
+        self.env["COMPOSE_FILE"] = os.pathsep.join(map(str, self.files))
 
     def _recorded(self) -> tuple[bool, str]:
         path = self.directory / OWNER_FILE
@@ -356,10 +368,10 @@ class Stack:
             return False, (
                 f"the ownership record in {self.directory} is not for project {self.project} here"
             )
-        known = set(written.get("resources", []))
-        if strange := [item for item in self._resources() if item not in known]:
+        if offenders := self._unmarked():
             return False, (
-                f"{strange[0]} of project {self.project} is not one this directory recorded"
+                f"{offenders[0]} of project {self.project} was not made by this run "
+                f"(it does not carry this record's token)"
             )
         return True, ""
 
@@ -447,7 +459,6 @@ def close_out(stack: Stack, clone: Path, results: dict, keep: bool) -> dict:
     out: nothing is suggested for a project this directory does not own. The results are
     changed in place and returned.
     """
-    stack.record_resources()
     decision = stack.may_remove()
     ok, why = decision
     kept = keep or any(status == HUMAN for status, _ in results.values())
@@ -785,7 +796,7 @@ def setup_outcome(output: str) -> str | None:
     return found[-1] if found else None
 
 
-def check_setup(stack, bootstrap, after_run=lambda: None) -> tuple[str, str]:
+def check_setup(stack, bootstrap) -> tuple[str, str]:
     """Check 1 passes when a repeat `make setup` leaves every service healthy and changes nothing.
 
     Setup is the one command; its first run stops for the two things only a person can do.
@@ -797,7 +808,6 @@ def check_setup(stack, bootstrap, after_run=lambda: None) -> tuple[str, str]:
 
     def run(step: str, allowed: dict[str, int]):
         code, output = stack.make_setup()
-        after_run()
         outcome = setup_outcome(output)
         if outcome not in allowed or code != allowed[outcome]:
             return (
@@ -876,9 +886,7 @@ def fresh(keep: bool) -> dict[str, tuple[str, str]]:
             stream.writelines(f"{k}={v}\n" for k, v in entries.items())
 
     try:
-        results["1 one command brings it up"] = check_setup(
-            stack, bootstrap, after_run=stack.record_resources
-        )
+        results["1 one command brings it up"] = check_setup(stack, bootstrap)
         if results["1 one command brings it up"][0] == PASS:
             try:
                 routed = resolve_endpoints(stack, read_env(clone / ".env"))

@@ -584,9 +584,8 @@ def test_a_fresh_run_removes_only_its_own_project_whatever_the_caller_exported(
             (b / name).write_text(FIXTURE if name == "compose.yaml" else "")
         stack = acceptance.Stack(b, own)
         stack.claim()  # nothing has this project's name yet
-        stack.record_owner()  # as a fresh run does when it creates the stack
+        stack.record_owner()  # as a fresh run does, before it creates anything
         stack.compose("up", "-d", "--no-build", "--pull", "never")
-        stack.record_resources()  # and as it does once the stack is up
         assert listed(own)[0] and listed(unrelated)[0]
         # A nested command, like the compose calls in setup, sees this run's project.
         nested = subprocess.run(
@@ -1019,14 +1018,12 @@ def test_a_stopped_foreign_project_with_volumes_is_refused_and_its_data_survives
     tmp_path, monkeypatch
 ):
     foreign, mine = (f"acc-test-{n}-{uuid.uuid4().hex[:6]}" for n in "fm")
-    a, b = tmp_path / "a", tmp_path / "b"
-    for d in (a, b):
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    for d in (a, b, c):
         d.mkdir()
     try:
         compose_project(a, foreign, "up", "-d")
-        compose_project(
-            a, foreign, "stop"
-        )  # a documented stop: containers go, volumes stay
+        compose_project(a, foreign, "stop")  # a stop: containers go, volumes stay
         assert listed(foreign)[1]
         # The review directory's .env names that project, but it never made it.
         for name in ("compose.yaml", ".env.example"):
@@ -1044,18 +1041,20 @@ def test_a_stopped_foreign_project_with_volumes_is_refused_and_its_data_survives
         assert not any("down" in call or "rm" in call for call in attempted)
         assert listed(foreign)[1]  # the volume survived
         assert "docker compose" not in text and "--volumes" not in text
-        # The recorded owner: stop, then the checked removal takes everything.
-        for name in ("compose.yaml", ".env.example"):
-            (a / name).write_text(FIXTURE if name == "compose.yaml" else "")
-        (a / ".env").write_text(f"COMPOSE_PROJECT_NAME={foreign}\n")
-        owner = acceptance.Stack(a, foreign)
+        # The owner records its project, then creates it: stop, then the checked
+        # removal takes everything, volumes and network included.
+        project_dir(c, mine)
+        owner = acceptance.Stack(c, mine)
         owner.record_owner()
-        owner.record_resources()
-        code, text = acceptance.teardown_here(a, {})
+        owner.compose("up", "-d", "--no-build", "--pull", "never")
+        owner.compose("stop")
+        assert listed(mine)[1]
+        code, text = acceptance.teardown_here(c, {})
         assert code == 0, text
-        assert listed(foreign) == ([], [])
+        assert listed(mine) == ([], [])
+        assert listed(foreign)[1]  # and the foreign volume is still there
     finally:
-        for project, directory in ((foreign, a), (mine, b)):
+        for project, directory in ((foreign, a), (foreign, b), (mine, c)):
             compose_file = str(directory / "compose.yaml")
             subprocess.run(
                 ["docker", "compose", "-p", project, "-f", compose_file]
@@ -1108,55 +1107,142 @@ def run_project(directory, name, *args):
     )  # fmt: skip
 
 
+def spy(monkeypatch):
+    """Record every Compose command the runner attempts, still running it."""
+    attempted = []
+    real = acceptance.Stack.compose
+    monkeypatch.setattr(
+        acceptance.Stack,
+        "compose",
+        lambda self, *args, **kw: attempted.append(args) or real(self, *args, **kw),
+    )
+    return attempted
+
+
+def removal_attempted(attempted):
+    return any("down" in call or "rm" in call for call in attempted)
+
+
+def tear_down(name, *directories):
+    for directory in directories:
+        if directory.exists():
+            subprocess.run(
+                ["docker", "compose", "-p", name, "-f", str(directory / "compose.yaml")]
+                + ["down", "--volumes", "--remove-orphans"],
+                capture_output=True,
+                cwd=directory,
+            )
+
+
+def owner_stack(directory, name):
+    """A stack made the way a fresh run makes one: recorded first, then created."""
+    project_dir(directory, name)
+    owner = acceptance.Stack(directory, name)
+    owner.record_owner()
+    owner.compose("up", "-d", "--no-build", "--pull", "never")
+    return owner
+
+
 @pytest.mark.skipif(not docker_available(), reason="needs Docker")
-def test_an_old_record_cannot_authorise_removing_a_later_stack_that_reused_the_name(
+def test_a_replacement_stack_with_the_same_name_is_never_this_runs_to_remove(
     tmp_path, monkeypatch
 ):
     name = f"acc-test-stale-{uuid.uuid4().hex[:6]}"
     a, b = tmp_path / "a", tmp_path / "b"
     try:
-        project_dir(a, name)
-        run_project(a, name, "up", "-d")
-        owner = acceptance.Stack(a, name)
-        owner.record_owner()
-        owner.record_resources()  # the ids of the volumes and networks this run made
+        owner_stack(a, name)
         saved = (a / ".acceptance-owner").read_text()
         code, text = acceptance.teardown_here(a, {})
         assert code == 0 and listed(name) == ([], []), text
         assert not (
             a / ".acceptance-owner"
         ).exists()  # a used record authorises nothing
-        # Someone else reuses the project name in another directory, and stops it.
+        # Someone else reuses the name in another directory, and stops it.
         project_dir(b, name)
         run_project(b, name, "up", "-d")
         run_project(b, name, "stop")
         replacement = listed(name)
         assert replacement[1]
-        attempted = []
-        real = acceptance.Stack.compose
-        monkeypatch.setattr(
-            acceptance.Stack,
-            "compose",
-            lambda self, *args, **kw: attempted.append(args) or real(self, *args, **kw),
-        )
+        attempted = spy(monkeypatch)
         # With the record gone, the old directory is refused.
-        code, text = acceptance.teardown_here(a, {})
-        assert code == 1 and listed(name) == replacement
-        # Had a failed cleanup left the record, its ids are not the replacement's.
+        assert acceptance.teardown_here(a, {})[0] == 1
+        # A failed cleanup is simulated by restoring the record. It carries the token,
+        # and the replacement's volume and network do not.
         (a / ".acceptance-owner").write_text(saved)
         code, text = acceptance.teardown_here(a, {})
-        assert code == 1 and "not one" in text, text
-        assert not any("down" in call or "rm" in call for call in attempted)
-        assert listed(name) == replacement  # the replacement's volume survived
+        assert code == 1 and "not made by this run" in text, text
+        # Closeout used to adopt whatever shared the name, then offer to remove it.
+        stack = acceptance.Stack(a, name)
+        results = {"2 chat through Hermes": ("NEEDS A PERSON", "sign in")}
+        acceptance.close_out(stack, a, results, keep=True)
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 1  # still refused: closeout recorded nothing
+        assert not removal_attempted(attempted)
+        assert listed(name) == replacement  # the replacement's resources survived
     finally:
-        for directory in (a, b):
-            if directory.exists():
-                subprocess.run(
-                    ["docker", "compose", "-p", name]
-                    + ["-f", str(directory / "compose.yaml")]
-                    + ["down", "--volumes", "--remove-orphans"],
-                    capture_output=True, cwd=directory,
-                )  # fmt: skip
+        tear_down(name, a, b)
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_a_volume_recreated_in_the_same_second_is_still_not_this_runs(
+    tmp_path, monkeypatch
+):
+    # A name and a one-second creation time would collide here; a label cannot.
+    name = f"acc-test-same-{uuid.uuid4().hex[:6]}"
+    a = tmp_path / "a"
+    try:
+        owner = owner_stack(a, name)
+        volume = f"{name}_data"
+        owner.compose("stop")
+        owner.compose("rm", "-f")
+        subprocess.run(
+            ["docker", "volume", "rm", volume], check=True, capture_output=True
+        )
+        subprocess.run(  # the same name, made at once, by someone else: no run token
+            ["docker", "volume", "create", volume]
+            + ["--label", f"com.docker.compose.project={name}"],
+            check=True, capture_output=True,
+        )  # fmt: skip
+        attempted = spy(monkeypatch)
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 1 and volume in text, text
+        assert not removal_attempted(attempted)
+        assert (
+            volume
+            in subprocess.run(
+                ["docker", "volume", "ls", "-q"], capture_output=True, text=True
+            ).stdout
+        )
+    finally:
+        tear_down(name, a)
+        subprocess.run(["docker", "volume", "rm", f"{name}_data"], capture_output=True)
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_the_runs_own_volumes_and_network_carry_its_token_and_nothing_else_does(
+    tmp_path,
+):
+    name = f"acc-test-label-{uuid.uuid4().hex[:6]}"
+    a = tmp_path / "a"
+    try:
+        owner_stack(a, name)
+        token = json.loads((a / ".acceptance-owner").read_text())["token"]
+        label = '{{index .Labels "implicity.acceptance.run"}}'
+        project = f"label=com.docker.compose.project={name}"
+        for kind in ("volume", "network"):
+            names = subprocess.run(
+                ["docker", kind, "ls", "-q", "--filter", project],
+                capture_output=True, text=True, check=True,
+            ).stdout.split()  # fmt: skip
+            assert names
+            for item in names:
+                out = subprocess.run(
+                    ["docker", kind, "inspect", item, "--format", label],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()  # fmt: skip
+                assert out == token
+    finally:
+        tear_down(name, a)
 
 
 @pytest.mark.skipif(not docker_available(), reason="needs Docker")
@@ -1164,11 +1250,7 @@ def test_a_failed_cleanup_keeps_the_proof_so_the_owner_can_retry(tmp_path, monke
     name = f"acc-test-retry-{uuid.uuid4().hex[:6]}"
     a = tmp_path / "a"
     try:
-        project_dir(a, name)
-        run_project(a, name, "up", "-d")
-        stack = acceptance.Stack(a, name)
-        stack.record_owner()
-        stack.record_resources()
+        owner_stack(a, name)
         real = acceptance.Stack.compose
 
         def failing(self, *args, **kw):
@@ -1183,11 +1265,7 @@ def test_a_failed_cleanup_keeps_the_proof_so_the_owner_can_retry(tmp_path, monke
         code, text = acceptance.teardown_here(a, {})
         assert code == 0 and listed(name) == ([], []), text
     finally:
-        subprocess.run(
-            ["docker", "compose", "-p", name, "-f", str(a / "compose.yaml")]
-            + ["down", "--volumes", "--remove-orphans"],
-            capture_output=True, cwd=a,
-        )  # fmt: skip
+        tear_down(name, a)
 
 
 def nested_setup_output(stack):
@@ -1317,15 +1395,6 @@ def test_the_clone_never_inherits_the_callers_python_environment(tmp_path):
         [sys.executable, "-c", program], env=clean, capture_output=True, text=True
     )
     assert ok.returncode == 0, ok.stderr
-
-
-def test_check_1_records_the_stacks_resources_after_every_setup_run():
-    # The first run creates volumes and networks; later runs may add more. The ownership
-    # record must hold them before anything asks whether the stack is this run's.
-    stack = SetupStack([KEY, SIGN_IN, SIGN_IN])
-    steps = []
-    acceptance.check_setup(stack, lambda: None, after_run=lambda: steps.append(1))
-    assert len(steps) == 3
 
 
 def test_the_fresh_clone_lives_outside_the_cleaned_temporary_directory(
