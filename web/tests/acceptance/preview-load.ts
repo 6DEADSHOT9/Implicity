@@ -26,8 +26,10 @@ export async function holdPreviewDocuments(page: Page) {
     async release(requests: PreviewRequests, { atATime = LOAD_AT_A_TIME, deadline = MOUNT_DEADLINE, budget = LOAD_BUDGET }: Options = {}) {
       await page.unroute("**/preview.html*");
       const routes = held.splice(0);
-      // A frame the gallery replaced (the screen size changed) is gone; loading its document would be wasted work.
-      const live = routes.filter((route) => !route.request().frame().isDetached());
+      // A frame the gallery replaced (the screen size changed) is gone; loading its document would be wasted work. The
+      // page says which frames are there: Playwright can still count a replaced frame as attached for a moment.
+      const present = new Set(await Promise.all((await page.locator("iframe.gallery-preview-frame").elementHandles()).map((element) => element.contentFrame())));
+      const live = routes.filter((route) => present.has(route.request().frame()));
       await Promise.all(routes.filter((route) => !live.includes(route)).map((route) => route.abort().catch(() => undefined)));
       const late: Late[] = [];
       const identity = (route: Route): Preview => { const query = new URL(route.request().url()).searchParams; return { entry: query.get("entry") ?? "", state: query.get("state") ?? "" }; };
@@ -39,8 +41,15 @@ export async function holdPreviewDocuments(page: Page) {
           const frame = route.request().frame();
           loading.peak = Math.max(loading.peak, ++loading.now);
           await route.continue().catch(() => undefined);
-          const settled = await frame.waitForFunction(() => { const html = document.documentElement; return !!(html.dataset.previewMounted || html.dataset.previewFailed); }, undefined, { timeout: Math.max(1, Math.min(deadline, end - Date.now())) }).then(() => true, () => false);
-          if (!settled && !frame.isDetached()) late.push({ preview: identity(route), lost: requests.about([identity(route)]) });
+          // Polled on a timer: the default waits for animation frames, which a frame scrolled out of view never gets.
+          // A document that is being replaced has no element yet: that is still waiting, not an answer.
+          const timedOut = await frame.waitForFunction(() => { const html = document.documentElement; return !!(html?.dataset.previewMounted || html?.dataset.previewFailed); }, undefined, { polling: 100, timeout: Math.max(1, Math.min(deadline, end - Date.now())) }).then(() => false, (error: Error) => {
+            if (error.name === "TimeoutError") return true;
+            // Only a frame the gallery replaced may go away mid-wait; anything else is a fault in the check itself.
+            if (frame.isDetached()) return false;
+            throw error;
+          });
+          if (timedOut) late.push({ preview: identity(route), lost: requests.about([identity(route)]) });
           loading.now--;
         }
       }));

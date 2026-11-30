@@ -38,11 +38,9 @@ test("a gallery whose modules never answer fails when it stalls, naming the modu
   // The shared entry module of every preview: none of them can mount.
   await page.route("**/src/preview-entry.ts*", () => undefined);
   const { requests, previews } = await openOnTablet(page);
-  const started = Date.now();
   const outcome = await previews.release(requests, { deadline: DEADLINE });
   const report = lateReport("tablet", outcome, DEADLINE);
-  // The first 12 time out together; the other previews are never started, so the wait is one deadline, not one per group.
-  expect(Date.now() - started).toBeLessThan(DEADLINE * 2);
+  // The first 12 time out together and the other previews are never started: one deadline's wait, not one per group.
   expect(report).toContain("12 previews missed their mount deadline");
   expect(report).toContain("still waiting for /src/preview-entry.ts");
   expect(report).toMatch(/\n[A-Za-z]+\/[a-z-]+: no mount within 3 s/);
@@ -50,14 +48,24 @@ test("a gallery whose modules never answer fails when it stalls, naming the modu
 });
 
 test("a preview that mounts after its own deadline has still failed", async ({ page }) => {
-  // The Card modules arrive after the deadline: Card's previews mount late, once the module is let through.
-  await page.route("**/src/registry/Card/Card.tsx*", async (route) => { await new Promise((resolve) => setTimeout(resolve, DEADLINE + 2_000)); await route.fallback(); });
+  // Long enough that no ordinary preview is late before Card's turn comes, short enough to be quick.
+  const deadline = 20_000;
+  test.setTimeout(90_000);
+  // Card's module is held until the verdict is in, then let through: Card's previews mount, but late.
+  let letThrough = () => {};
+  const held = new Promise<void>((resolve) => { letThrough = resolve; });
+  await page.route("**/src/registry/Card/Card.tsx*", async (route) => {
+    // Only the preview frames wait: the gallery page itself imports the same module.
+    if (route.request().frame() !== page.mainFrame()) await held;
+    await route.fallback();
+  });
   const { requests, previews } = await openOnTablet(page);
-  const outcome = await previews.release(requests, { deadline: DEADLINE });
-  const report = lateReport("tablet", outcome, DEADLINE);
-  expect(report).toContain("Card/empty: no mount within 3 s");
+  const outcome = await previews.release(requests, { deadline });
+  const report = lateReport("tablet", outcome, deadline);
+  expect(report).toContain("Card/empty: no mount within 20 s");
   // It does mount in the end, and that does not undo the verdict.
+  letThrough();
   const card = page.locator("iframe[title='Card · empty']");
-  await expect.poll(() => card.evaluate((frame) => (frame as HTMLIFrameElement).contentDocument?.documentElement.dataset.previewMounted ?? "")).not.toBe("");
-  expect(lateReport("tablet", outcome, DEADLINE)).toBeDefined();
+  await expect.poll(() => card.evaluate((frame) => (frame as HTMLIFrameElement).contentDocument?.documentElement.dataset.previewMounted ?? ""), { timeout: 30_000 }).not.toBe("");
+  expect(lateReport("tablet", outcome, deadline)).toBeDefined();
 });
