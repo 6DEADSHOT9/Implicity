@@ -4,7 +4,7 @@ import defaultLook from "../../../contracts/looks/default.json" with { type: "js
 import focusedLook from "../../../contracts/looks/focused.json" with { type: "json" };
 import notebookLook from "../../../contracts/looks/notebook.json" with { type: "json" };
 import { selectGallerySettings } from "../browser/gallery-test-helpers";
-import { holdPreviewDocuments } from "./preview-load";
+import { holdPreviewDocuments, lateReport } from "./preview-load";
 import { watchPreviewRequests } from "./preview-requests";
 
 // Stage 1 check 3 (docs/stage-1-spec.md): the gallery shows all 39 component skeletons in three looks, on desktop and
@@ -101,7 +101,8 @@ for (const look of looks) {
         await selectGallerySettings(page, { Look: look.id, "Screen size": device, Mode: mode, Density: look.density, "Text size": String(look.text_size) });
         if (previews.waiting) {
           await page.waitForFunction((wanted) => [...document.querySelectorAll("iframe.gallery-preview-frame")].every((frame) => (frame as HTMLElement).dataset.deviceClass === wanted), device);
-          await previews.release();
+          const report = lateReport(`${look.id}/${device}/${mode}`, await previews.release(requests));
+          if (report) throw new Error(report);
         }
         let last: Problem[] = [];
         // Mounting takes seconds, not minutes: a longer wait would only hide a frame that never will.

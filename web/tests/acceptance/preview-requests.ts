@@ -5,6 +5,8 @@ import type { Page, Request } from "@playwright/test";
 export type Preview = { entry: string; state: string };
 const marker = ({ entry, state }: Preview) => `entry=${entry}&state=${state}`;
 
+export type PreviewRequests = ReturnType<typeof watchPreviewRequests>;
+
 export function watchPreviewRequests(page: Page) {
   const failed: { what: string; url: string; frame: string }[] = [];
   const waiting = new Set<Request>();
