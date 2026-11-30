@@ -328,8 +328,9 @@ class Stack:
         declared = self._declared()
         offenders = []
         for kind in ("volume", "network"):
+            # By name: `ls -q` gives a network's id, which the configured names never equal.
             listing = lambda *filters: set(subprocess.run(  # noqa: E731
-                ["docker", kind, "ls", "-q", *filters],
+                ["docker", kind, "ls", "--format", "{{.Name}}", *filters],
                 capture_output=True, text=True, check=True,
             ).stdout.split())  # fmt: skip
             names = listing("--filter", project) | (declared[kind] & listing())
@@ -390,7 +391,8 @@ class Stack:
             )
         try:
             offenders = self._unmarked()
-        except (RuntimeError, ValueError) as error:  # unable to say what teardown would remove
+        except (RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+            # unable to say what teardown would remove
             return False, str(error)
         if offenders:
             return False, (

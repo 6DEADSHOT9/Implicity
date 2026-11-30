@@ -1284,6 +1284,38 @@ def test_a_same_name_volume_with_no_labels_at_all_is_refused_and_survives(
 
 
 @pytest.mark.skipif(not docker_available(), reason="needs Docker")
+def test_a_same_name_network_with_no_labels_at_all_is_refused_and_survives(
+    tmp_path, monkeypatch
+):
+    # `network ls -q` gives ids, the configuration gives names: they must be matched.
+    name = f"acc-test-net-{uuid.uuid4().hex[:6]}"
+    a = tmp_path / "a"
+    network = f"{name}_default"
+    try:
+        owner = owner_stack(a, name)
+        saved = (a / ".acceptance-owner").read_text()
+        owner.compose("down", "--volumes", "--remove-orphans")
+        subprocess.run(  # an independent network: no labels at all
+            ["docker", "network", "create", network], check=True, capture_output=True
+        )
+        (a / ".acceptance-owner").write_text(saved)
+        attempted = spy(monkeypatch)
+        code, text = acceptance.teardown_here(a, {})
+        assert code == 1 and network in text, text
+        assert not removal_attempted(attempted)
+        assert (
+            network
+            in subprocess.run(
+                ["docker", "network", "ls", "--format", "{{.Name}}"],
+                capture_output=True, text=True,
+            ).stdout.split()
+        )  # fmt: skip
+    finally:
+        tear_down(name, a)
+        subprocess.run(["docker", "network", "rm", network], capture_output=True)
+
+
+@pytest.mark.skipif(not docker_available(), reason="needs Docker")
 def test_the_runs_own_volumes_and_network_carry_its_token_and_nothing_else_does(
     tmp_path,
 ):
