@@ -70,7 +70,7 @@ _Avoid_: Change record, adaptation
 
 **State**:
 The current value of every dimension: layout, look, answer style, Home and workflows.
-_Avoid_: Config, profile
+_Avoid_: Config, profile (a typing profile is something else, and the page is About you)
 
 **Explicit**:
 Set by the person, and never overridden by inference until they return it to automatic.
@@ -79,6 +79,24 @@ _Avoid_: Manual, override, pinned
 **Lock**:
 A switch that stops changes to one area: look, layout, answer style or Home.
 _Avoid_: Pin, freeze (freeze is the master switch over all areas)
+
+### The person
+
+**About you**:
+The page where a person sees and corrects everything Implicity has learned about them.
+_Avoid_: Profile, account, Settings (Settings configures the app)
+
+**Memory item**:
+Something the person said that Implicity keeps.
+_Avoid_: Fact, note, a memory
+
+**Inference**:
+Something Implicity concluded about the person: a momentary state, a lasting trait or a guest session.
+_Avoid_: Belief (a belief is about a dimension's value), insight, label
+
+**Typing profile**:
+The owner's timing statistics on one device, which a session's typing is compared against.
+_Avoid_: Profile on its own, keystroke log, fingerprint
 
 ### Interface
 
@@ -89,6 +107,10 @@ _Avoid_: Component library, catalogue (the catalogue is the tool that lists the 
 **Skeleton**:
 A registry component: structure, behaviour, schema and events, styled with tokens only.
 _Avoid_: Template, base component
+
+**Component default**:
+The value a registry component uses when nothing more specific is given, such as long answers shown folded.
+_Avoid_: Default prop, setting
 
 **Layout spec**:
 The persistent description of the workspace, changed only through the arbiter.

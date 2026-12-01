@@ -2,7 +2,8 @@
 
 Read `CONTEXT.md` first and use its terms exactly. Then read the document for the
 area you are touching: `docs/architecture.md`, `docs/contracts.md`,
-`docs/components.md`, `docs/stage-1-spec.md`. Decisions and their reasons are in
+`docs/components.md`, `docs/stage-1-spec.md`, `docs/pre-stage-2-spec.md`,
+`docs/stage-2-spec.md`. Decisions and their reasons are in
 `docs/adr/`.
 
 ## Rules that never bend
