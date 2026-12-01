@@ -27,7 +27,8 @@ These never move. Only additions, such as a new shortcut chip, are allowed.
 | Composer | Input with attachments and shortcut chips | Prompt Input | Direct |
 | ChatHeader | Title, kind-of-chat badge, settings. The badge is hidden until kinds of chat exist (Stage 3). Conversation titles are a separate ticket; until then a conversation is titled "New chat" | Badge, Button, Dropdown Menu | Composed |
 | Search | Search across chats, also the command palette | Command (the shadcn/ui component) | Direct |
-| Settings | Preferences, locks, "What Implicity notices", change history, quota detail | Dialog or Sheet, Tabs, Field, Switch, Table | Composed |
+| Settings | App configuration only: locks, freeze, look, access, quota detail. Its Preferences, "What Implicity notices" and Change history tabs move to AboutYou when that entry is built | Dialog or Sheet, Tabs, Field, Switch, Table | Composed |
+| AboutYou (planned, Stage 2) | The page where a person sees and corrects everything Implicity has learned about them: a full page with its own section navigation. Not yet in the registry or in the counts below | Tabs, Item, Card, Field, Switch, Table, Empty | Composed |
 
 ### Conversation
 
@@ -97,7 +98,7 @@ Other widgets, such as a CI tracker or supplier watch, are a DataTable, DataChar
 - The version switcher and the answer-form switcher (prose, list, table) belong to MessageActions.
 - Diffs and stack traces are variants of CodeBlock.
 - Empty states use shadcn/ui's Empty inside the navigation and widgets.
-- Locks and the change history live in Settings.
+- Locks live in Settings. The change history lives in About you.
 - Workbenches and dashboards are arrangements of the components above.
 
 ## What every component declares
@@ -149,7 +150,7 @@ A look is a named set of token values, and every component reads only tokens.
 | Motion | None, subtle, full. Follows the system's reduced-motion setting and is not learned |
 
 - Every look has a light and a dark variant. The mode follows the system, at onboarding and afterwards, unless the person has saved a choice.
-- A few presets ship with the product. Hermes can generate a look from a request or a rule's suggestion, always as a proposal with a preview.
+- Six presets ship with the first release: default, focused, notebook, editorial, midnight and soft. In Stage 2 a person chooses among them. Hermes generating a look from a request or a rule's suggestion, always as a proposal with a preview, is Stage 3.
 - The later backend proposal gate must validate text contrast, minimum text and target sizes, a consistent spacing scale, a limited palette, comfortable line length and clear heading steps; it must also assess colour harmony before a proposed look is offered.
 - Judgment principles such as visual hierarchy, grouping and restraint are guidance inside Hermes's "propose a look" skill.
 - Automatic changes on a scale move one step at a time; the person can set any value directly.

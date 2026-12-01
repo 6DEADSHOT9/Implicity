@@ -1,0 +1,3 @@
+# Consent follows the features
+
+ADR 0015 had memory, deleted drafts and state inference all agreed on one onboarding screen. None of the three exists in the first release, so that screen would ask people to agree to things that are not there. The screen now shows only what is built. In the first release it has no switches: it says what is recorded, that it stays on the machine, and that what is sent in chat goes to the model. Each later feature is agreed when it arrives, in its own moment after the update, on by default with the option to turn it off. The on-by-default stance of ADR 0015 is unchanged; only the timing moves.

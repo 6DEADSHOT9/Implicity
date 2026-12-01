@@ -121,16 +121,16 @@ Everything Implicity adapts is a piece of state, and every change to it passes t
 
 **Never changes.** New chat, Search, Settings, Stop and the composer stay where they are. Other shell items never reorder on their own; the shell only gains additions.
 
-**Automatic, with a Keep/Undo notice.** Rules apply small, reversible changes on their own. The first build has eight:
+**Automatic, with a Keep/Undo notice.** Rules apply small, reversible changes on their own. There are eight. Stage 2 builds seven; the project panel waits for projects, which are Stage 3:
 
 1. Reasoning opens expanded or folded.
 2. Long answers open or folded.
 3. Data shown as a table or a chart.
 4. Sources panel docked.
-5. Project panel docked.
+5. Project panel docked (Stage 3, with projects).
 6. Shortcut chips for repeated Commands.
 7. Density.
-8. Answer style.
+8. Answer style: length, order and form. Tone is explicit only.
 
 **Proposed first.** Looks, widgets, workflows, schedules, new kinds of chat, and everything Hermes drafts are offered with Keep and Dismiss and are never applied silently.
 
@@ -161,7 +161,7 @@ Any automatic change on a scale moves one step, and the next step needs fresh ev
 - **Undo** turns that change off for good. It becomes the person's explicit choice, and only they can turn it back on.
 - **Judging it.** A change is judged by whether it was kept, whether the manual action it replaced stops, and whether the person works against it. A change that is fought reverts itself with a notice. Judging and self-reverting arrive with Stage 2; the Stage 1 engine never reverts on its own.
 - **Locks.** Look, layout, answer style and Home can each be locked, and one master switch freezes everything.
-- **Manual control.** Every learned setting has a control in Settings. Setting it by hand is recorded as explicit and stops inference for it, and "return to automatic" hands it back.
+- **Manual control.** Every learned setting has a control in About you. Setting it by hand is recorded as explicit and stops inference for it, and "return to automatic" hands it back.
 - **Said in chat.** "Keep answers short from now on" sets the setting directly, as an explicit setting through the arbiter, with a chip offering Undo.
 
 ## Know: memory, answer style and drafts
@@ -209,16 +209,16 @@ Implicity infers momentary states, lasting traits and whether a guest is using i
 **Rules for every inference.**
 
 - Stored in SQLite only, never in PostHog.
-- Shown under "What Implicity notices", where each item can be corrected or deleted.
-- Never stated to the person as fact. A "Noticed" chip with a correction is the limit.
-- Momentary states expire after a day. Patterns built from them expire after 30 days.
+- Shown in About you, under "What I've noticed about you", worded as an observation with where it came from. What correcting one does afterwards is an open question (see About you).
+- Never asserted by the assistant in conversation; a "Noticed" chip with a correction is the limit there. About you may show inferences, because the person came to look (ADR 0032).
+- Momentary states expire after a day. Patterns built from them expire after 30 days. About you shows only a state in effect now, described by its effect, and keeps no history of them.
 - Nothing is inferred until the owner has about ten sessions across five days on that device.
 
 **Traits.** A trait exists only if it changes something, and each one declares what it adapts. The starting set is experience level per domain, preference for detail, and pace. Age group and gender are added only when a specific adaptation needs them.
 
 **Health-related needs.** Framed as needs, not conditions: the system stores "benefits from larger targets", never a diagnosis. Changes are subtle and grow one step at a time. None of it goes to the model or to PostHog.
 
-**What inferences may be used for.** Adjusting the current answer and interface: shorter replies, fix first, fewer interruptions, holding back nudges. New uses arrive only through a code upgrade, are listed read-only in Settings, and are announced with a one-line notice. Two limits are permanent: never to increase usage, and never timed to when someone is most persuadable.
+**What inferences may be used for.** Adjusting the current answer and interface: shorter replies, fix first, fewer interruptions, holding back nudges. New uses arrive only through a code upgrade, are listed read-only in About you, and are announced with a one-line notice. Two limits are permanent: never to increase usage, and never timed to when someone is most persuadable.
 
 **The owner's typing profile.** Timing statistics per device, kept in SQLite and deleted by "reset learning". The per-session statistics it is built from are stored in PostHog like every other signal.
 
@@ -227,6 +227,7 @@ Implicity infers momentary states, lasting traits and whether a guest is using i
 - Learning pauses for that session, and the owner's memory is neither used nor shown.
 - A quiet banner says the session is not being learned from, with "It's me" to restore everything.
 - The session is marked either way, in SQLite and never on events, so the owner can exclude it later even if the guest tapped "It's me". Only sessions currently set aside or explicitly excluded are left out of feature counts and baselines.
+- About you is locked for the rest of that session until the access gate is passed again. "It's me" alone does not unlock it (ADR 0034).
 - Set-aside data is kept seven days, then deleted unless the owner claims it.
 - An optional setting, off by default, keeps a guest's typing pattern as an unnamed "Guest A" to recognise them next time. The owner can name them. The banner tells the guest that returning guests are recognised.
 
@@ -265,22 +266,56 @@ The Act layer lets Implicity do things for the person, always by proposal and al
 
 **Background work.** Labelling chats, extracting memory, drafting proposals and refreshing widgets share the Codex subscription with the person's chats. The person's chat always comes first. Background work runs only when no chat is in progress and the quota is `ok`: it stops near the subscription's limit (default 90% of any usage window) and at its own daily cap (default 200,000 tokens). Both limits are the person's to change in Settings, for a larger plan. The quota comes from Hermes's usage windows (ADR 0023) and is shown in the sidebar footer, with detail in Settings.
 
+## About you
+
+About you is the one place where a person sees and corrects everything Implicity has learned about them. It is a view and stores nothing of its own: the app assembles it by asking each module through its interface, and every edit goes back through the module that owns the fact (ADR 0031).
+
+**Where it lives.** A full page in the main area with its own section navigation, opened from an "About you" entry in the sidebar footer. It is its own registry entry, separate from Settings, and is made of individual items, not one document.
+
+**Sections.** A section appears only once its feature has shipped.
+
+| Section | Shows | Arrives |
+| --- | --- | --- |
+| How you like things | Every learned setting, marked as learned, set by you or default, with its control and "return to automatic" | Stage 2 |
+| How answers are written | Length, order, form and tone | Stage 2 |
+| What I remember | Every memory item, with edit and delete | Stage 3, with memory |
+| What changed and why | Every decision with its reason and evidence, kept or undone. Only the current one can be undone | Stage 2 |
+| Your data | The signal families collected, what each is used for and how much has been gathered, with the control to clear everything. A minimal version sits in Settings during Pre-Stage 2 | Stage 2 |
+| What I've noticed about you | The inferences the design already makes: momentary states, lasting traits and guest sessions | With those features |
+| Your kinds of chat | The person's custom kinds | With custom kinds |
+
+**Rules.**
+
+- **By setting, not by kind.** Each setting shows its general value, then only the kinds of chat where it differs.
+- **"Still learning".** A setting with some evidence but no value past its gate carries this label. It shows no counts and no direction, and adds no threshold of its own (ADR 0033).
+- **What is collected is described, not dumped.** "Your data" speaks in plain language. The raw numbers are in the export only.
+- **Plain words on screen.** The glossary governs code and documents. Text the person reads uses everyday language.
+- **Locked for a suspected guest.** See the guest rules above (ADR 0034).
+
+**Settings** now holds only what configures the app: locks, freeze, look, access and quota. The manual controls, the change history and "What Implicity notices" moved here.
+
+**Open questions.** Two are deliberately undecided, and nothing is built on them until the owner settles each by interview:
+
+- What correcting an inference does afterwards, such as whether it can ever be inferred again.
+- Adding memory items or traits by hand. Wanted for a later update.
+
 ## Consent, controls and protection
 
 The person agrees once at onboarding, can see and correct everything afterwards, and can step outside it for any conversation.
 
-**Onboarding.** A short intro, then one screen with three switches, all on, each explained in one line: memory, deleted drafts, and state inference. The screen also says a typing profile is kept. It asks nothing else. The choices are saved by the memory module, so the person agrees once on any browser. In Stage 1 the first look follows the system's dark or light setting; mapping text size and touch to the first look is later work (#166). Everything else is learned.
+**Onboarding.** A short intro, then one screen that shows only what is built. Until memory, deleted drafts and state inference ship, it has no switches: it says what is recorded (how the app is used, including typing and reading statistics, never what is typed), that it stays on this machine, and that what is sent in chat goes to the model. Each later feature is agreed when it arrives, on by default with the option to turn it off (ADR 0015, amended by ADR 0046). The design for the full screen is one switch each for memory, deleted drafts, and state inference. The screen also says a typing profile is kept. It asks nothing else. The choices are saved by the memory module, so the person agrees once on any browser. In Stage 1 the first look follows the system's dark or light setting; mapping text size and touch to the first look is later work (#166). Everything else is learned.
 
 **Temporary chat.** A chat that sends no behaviour events, saves no memory, reads no drafts and feeds no inference. It is kept only while it is open: it never appears in the person's chats, it is deleted when they leave it, and a daily cleanup removes any left older than a day. Deleting it also removes its Hermes session and the Agent module's record of that session. If Hermes cannot delete a session, the Agent keeps retrying until Hermes confirms it is gone. Four rare causes can leave a temporary turn's Hermes session unknown to Implicity, so it cannot be deleted: the app process stopping before the session id is stored; Hermes dropping the connection after accepting the turn; Hermes withholding its response headers for more than five seconds after the browser has gone; and the Agent's storage failing as it writes the id. Such a session stays in Hermes until it is deleted by hand or Hermes's own retention is configured; the README names these causes, and #169 tracks closing them. If the Agent itself cannot accept the cleanup when the person leaves, the chat is still deleted at once and the App retries the handoff later. A temporary chat continues from its earlier turns as text only, because Hermes stores nothing for it (#170 tracks carrying earlier tool results). Backups never contain a temporary chat, except the Agent's records of pending Hermes deletions, which hold ids only, no text. "Deleted" means gone from the app and from every backup; bytes left in the live database file's free space are covered by the machine's disk encryption (see Protection at rest), with no forced overwrite on the running machine.
 
-**Data controls, in Settings.**
+**Data controls, in About you, under "Your data".**
 
 | Control | What it does |
 | --- | --- |
 | See | Everything noticed, remembered and inferred, and every change with its reason |
-| Delete | Any single item. The matching events are removed from PostHog too. |
+| Delete | Any single item. Deleting a conversation removes its content and keeps its behaviour events, which hold no content (ADR 0036). |
+| Clear everything | Removes all behaviour events and everything learned. This is the way to remove events. |
 | Reset | By area, each separately: learning, memory, drafts, typing profile |
-| Export | Everything, as a file |
+| Export | After Stage 2. Two kinds: everything, or learning only (ADRs 0041 to 0045) |
 | Uses | A read-only list of what Implicity does with what it infers |
 
 **Access.** Open from the machine itself. A passcode is required from any other device on the network. Containers on the same machine count as the machine itself, like any local process. Stage 1 publishes the app on loopback only and ships no network ingress; a secure ingress for other devices, with TLS and the passcode, is later work (#165). Implicity's MCP server is reachable only on the stack's internal network, never through a published port (ADR 0030).
@@ -328,14 +363,17 @@ Hermes is the agent, and it can draft and request but never apply.
 
 ## Build order
 
-Four stages, each usable on its own.
+Five stages. The first release comes at the end of Stage 2, and everything after it ships as updates (ADR 0035).
 
-1. **Foundation.** Three spikes first. Then the shell, all 39 component skeletons with a gallery and three hand-written looks, chat through Hermes, onboarding, capture of every Stage 1 signal into PostHog, and the adaptive engine with its demo app.
-2. **Shape.** The eight automatic adaptations, looks, Undo, locks, Settings.
-3. **Know.** Memory, projects, answer style, kinds of chat, deleted drafts, states, traits, guest detection.
-4. **Act, first part.** Home, widgets, schedules, media.
+| Stage | What it delivers |
+| --- | --- |
+| 1. Foundation | Done. Three spikes, the shell, all 39 component skeletons with a gallery and three hand-written looks, chat through Hermes, onboarding, capture of every Stage 1 signal into PostHog, and the adaptive engine with its demo app. |
+| Pre-Stage 2. Complete interface | Everything a person sees and uses that involves no learning: the workspace on a layout spec, full answers, message actions, sources, attachments, the sidebar, Home, Settings, six looks, failure states, and unattended setup. It ends with a product that is complete and presentable and adapts nothing. See `pre-stage-2-spec.md`. |
+| 2. Adaptation layer | The engine in the real product: seven automatic adaptations, the five predefined kinds, change notices with Keep and Undo, reverting a fought change, answer style, locks, freeze, and About you. See `stage-2-spec.md`. **The first release.** |
+| 3. Know | Memory, projects and the project panel, custom kinds, deleted drafts, states, traits, guest detection, and everything Hermes proposes, including look offers. |
+| 4. Act | Home that learns, widgets, schedules, media. |
 
-**Later.** Nudges, workflows, workbenches, health-related needs, multi-device sync, the hosted version.
+**Later.** Export and import, rewriting one block of an answer, signing in from inside the app, upgrades and CI, nudges, workflows, workbenches, health-related needs, multi-device sync, the hosted version.
 
 **To verify during the build.**
 
